@@ -422,4 +422,14 @@ config JOYSTICK_SEESAW
 	  To compile this driver as a module, choose M here: the module will be
 	  called adafruit-seesaw.
 
+config JOYSTICK_RETROID_POCKET
+	tristate "Retroid Pocket 4 Pro built-in gamepad"
+	depends on SERIAL_DEV_BUS
+	help
+	  Say Y here to support the built-in controls of the Retroid Pocket
+	  4 Pro, which are read by an MCU attached to a SoC UART.
+
+	  To compile this driver as a module, choose M here: the module will
+	  be called retroid-pocket-gamepad.
+
 endif
