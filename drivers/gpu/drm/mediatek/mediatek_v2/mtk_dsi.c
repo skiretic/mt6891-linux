@@ -8869,11 +8869,6 @@ static int mtk_dsi_probe(struct platform_device *pdev)
 	dsi->is_slave = of_property_read_bool(dev->of_node,
 					      "mediatek,dual-dsi-slave");
 
-	ret = mipi_dsi_host_register(&dsi->host);
-	if (ret < 0) {
-		dev_err(dev, "failed to register DSI host: %d\n", ret);
-		return -EPROBE_DEFER;
-	}
 	of_id = of_match_device(mtk_dsi_of_match, &pdev->dev);
 	if (!of_id) {
 		dev_err(dev, "DSI device match failed\n");
@@ -8881,41 +8876,6 @@ static int mtk_dsi_probe(struct platform_device *pdev)
 	}
 
 	dsi->driver_data = (struct mtk_dsi_driver_data *)of_id->data;
-
-	if (!dsi->is_slave) {
-		endpoint = of_graph_get_next_endpoint(dev->of_node, NULL);
-		if (endpoint) {
-			remote_node = of_graph_get_remote_port_parent(endpoint);
-			if (!remote_node) {
-				dev_err(dev, "No panel connected\n");
-				ret = -ENODEV;
-				goto error;
-			}
-
-			dsi->bridge = of_drm_find_bridge(remote_node);
-			dsi->panel = of_drm_find_panel(remote_node);
-			of_node_put(remote_node);
-			if (IS_ERR_OR_NULL(dsi->bridge) && IS_ERR_OR_NULL(dsi->panel)) {
-				/*
-				 * chopin: the panel's own probe talks to the DSI link,
-				 * so waiting here for the panel deadlocks against it
-				 * (DSI waits for panel, panel waits for DSI).  Register
-				 * this component first - the panel is resolved again
-				 * when the display is enabled.
-				 */
-				dev_info(dev, "panel/bridge not up yet, continuing\n");
-				dsi->panel = NULL;
-				dsi->bridge = NULL;
-			}
-			if (dsi->panel)
-				dsi->ext = find_panel_ext(dsi->panel);
-			if (dsi->slave_dsi) {
-				dsi->slave_dsi->ext = dsi->ext;
-				dsi->slave_dsi->panel = dsi->panel;
-				dsi->slave_dsi->bridge = dsi->bridge;
-			}
-		}
-	}
 
 	dsi->engine_clk = devm_clk_get(dev, "engine");
 	if (IS_ERR(dsi->engine_clk)) {
@@ -8942,6 +8902,8 @@ static int mtk_dsi_probe(struct platform_device *pdev)
 	}
 
 	regs = platform_get_resource(pdev, IORESOURCE_MEM, 0);
+	if (!regs)
+		return -ENODEV;
 	dsi->regs = devm_ioremap(dev, regs->start, resource_size(regs));
 	if (!dsi->regs)
 		return -ENOMEM;
@@ -9002,6 +8964,53 @@ static int mtk_dsi_probe(struct platform_device *pdev)
 
 	INIT_DELAYED_WORK(&dsi->gir_off_delayed_work, panel_gir_off_delayed_work);
 
+	/*
+	 * rp4pro: register the host only once every resource that can defer
+	 * is held.  Registering creates (and synchronously probes) the panel
+	 * device; unregistering on a later error destroys it again, which in
+	 * run 8a looped panel probe/remove on every deferred-probe pass.
+	 */
+	ret = mipi_dsi_host_register(&dsi->host);
+	if (ret < 0) {
+		dev_err(dev, "failed to register DSI host: %d\n", ret);
+		return ret;
+	}
+
+	if (!dsi->is_slave) {
+		endpoint = of_graph_get_next_endpoint(dev->of_node, NULL);
+		if (endpoint) {
+			remote_node = of_graph_get_remote_port_parent(endpoint);
+			if (!remote_node) {
+				dev_err(dev, "No panel connected\n");
+				ret = -ENODEV;
+				goto error_host;
+			}
+
+			dsi->bridge = of_drm_find_bridge(remote_node);
+			dsi->panel = of_drm_find_panel(remote_node);
+			of_node_put(remote_node);
+			if (IS_ERR_OR_NULL(dsi->bridge) && IS_ERR_OR_NULL(dsi->panel)) {
+				/*
+				 * chopin: the panel's own probe talks to the DSI link,
+				 * so waiting here for the panel deadlocks against it
+				 * (DSI waits for panel, panel waits for DSI).  Register
+				 * this component first - the panel is resolved again
+				 * when the display is enabled.
+				 */
+				dev_info(dev, "panel/bridge not up yet, continuing\n");
+				dsi->panel = NULL;
+				dsi->bridge = NULL;
+			}
+			if (dsi->panel)
+				dsi->ext = find_panel_ext(dsi->panel);
+			if (dsi->slave_dsi) {
+				dsi->slave_dsi->ext = dsi->ext;
+				dsi->slave_dsi->panel = dsi->panel;
+				dsi->slave_dsi->bridge = dsi->bridge;
+			}
+		}
+	}
+
 	pm_runtime_enable(dev);
 
 #ifndef CONFIG_MTK_DISP_NO_LK
@@ -9034,18 +9043,25 @@ static int mtk_dsi_probe(struct platform_device *pdev)
 
 	ret = component_add(&pdev->dev, &mtk_dsi_component_ops);
 	if (ret != 0) {
+		/*
+		 * The clock/PHY references taken for LK's running link are
+		 * kept on purpose: dropping them would gate the DSI and blank
+		 * the picture LK left.
+		 */
 		dev_err(dev, "Failed to add component: %d\n", ret);
+		pm_runtime_put_noidle(dev);
 		pm_runtime_disable(dev);
 
-		goto error;
+		goto error_host;
 	}
 
 	DDPINFO("%s-\n", __func__);
 	return ret;
 
-error:
+error_host:
 	mipi_dsi_host_unregister(&dsi->host);
-	return -EPROBE_DEFER;
+error:
+	return ret;
 }
 
 static void mtk_dsi_remove(struct platform_device *pdev)
