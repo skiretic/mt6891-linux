@@ -25,6 +25,7 @@
 #include "panfrost_gem.h"
 #include "panfrost_features.h"
 #include "panfrost_regs.h"
+#include "panfrost_job.h"
 
 /*
  * Diagnostic switch (rp4pro): use the legacy Mali LPAE page table format even
@@ -85,6 +86,14 @@ static void panfrost_map_hist_add(struct panfrost_mmu *mmu, u64 iova, u64 len,
 	h->heap = bo ? bo->is_heap : 0;
 	spin_unlock(&panfrost_map_hist_lock);
 }
+
+/*
+ * rp4pro: hard-stop the faulting AS's running job before disabling the AS
+ * (kbase order), see panfrost_job_hard_stop_as().  0 = upstream order.
+ */
+static bool panfrost_fault_stop_first = true;
+module_param_named(fault_stop_first, panfrost_fault_stop_first, bool, 0644);
+MODULE_PARM_DESC(fault_stop_first, "On an unhandled GPU fault, hard-stop the AS's running job before disabling the AS (kbase order); 0 = upstream order");
 
 #define mmu_write(dev, reg, data) writel(data, dev->iomem + reg)
 #define mmu_read(dev, reg) readl(dev->iomem + reg)
@@ -1152,6 +1161,13 @@ static irqreturn_t panfrost_mmu_irq_handler_thread(int irq, void *data)
 				exception_type, panfrost_exception_name(exception_type),
 				access_type, access_type_name(pfdev, fault_status),
 				source_id);
+
+			if (READ_ONCE(panfrost_fault_stop_first)) {
+				u32 stopped = panfrost_job_hard_stop_as(pfdev, as);
+
+				dev_err(pfdev->base.dev, "fault AS%d: hard-stopped slots 0x%x before AS disable\n",
+					as, stopped);
+			}
 
 			if (owner) {
 				if (READ_ONCE(panfrost_fault_audit) > 0) {

@@ -1009,6 +1009,35 @@ void panfrost_jm_close(struct drm_file *file)
 	xa_destroy(&panfrost_priv->jm_ctxs);
 }
 
+/*
+ * rp4pro: kbase order for an unhandled MMU fault (kbase_mmu_report_fault_and_kill):
+ * hard-stop the jobs running on the faulting address space first, then
+ * disable the AS.  panfrost disabled the AS (FLUSH_MEM + UPDATE) while the
+ * job that faulted was still active; on image 17 that wait never finished
+ * ("AS_ACTIVE bit stuck"), the soft reset then timed out and the hard reset
+ * at 836 MHz was followed by a fault storm.  Only the slot's current job is
+ * stopped; JS_COMMAND_NEXT is left alone.  Returns the stopped slot mask.
+ */
+u32 panfrost_job_hard_stop_as(struct panfrost_device *pfdev, int as)
+{
+	u32 stopped = 0;
+	int js;
+
+	spin_lock(&pfdev->js->job_lock);
+	for (js = 0; js < NUM_JOB_SLOTS; js++) {
+		u32 status = job_read(pfdev, JS_STATUS(js));
+		u32 cfg = job_read(pfdev, JS_CONFIG(js));
+
+		if (status != 0x08 /* ACTIVE */ || (cfg & 0xf) != (u32)as)
+			continue;
+		job_write(pfdev, JS_COMMAND(js), JS_COMMAND_HARD_STOP);
+		stopped |= BIT(js);
+	}
+	spin_unlock(&pfdev->js->job_lock);
+
+	return stopped;
+}
+
 int panfrost_jm_is_idle(struct panfrost_device *pfdev)
 {
 	struct panfrost_job_slot *js = pfdev->js;
