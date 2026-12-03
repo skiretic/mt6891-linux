@@ -719,3 +719,6 @@
 
 /* Wi-Fi / BT (consys + wifi + carve-outs); inert unless rp4pro_wifi.config */
 #include "mt6893-retroid-rp4pro-wifi.dtsi"
+
+/* battery, vibrator, LEDs; inert unless rp4pro_misc.config */
+#include "mt6893-retroid-rp4pro-misc.dtsi"

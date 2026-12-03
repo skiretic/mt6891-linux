@@ -1211,4 +1211,15 @@ config CHOPIN_ADC_BATTERY
 	  bq27xxx driver, so derive the battery percentage from the MT6360
 	  charger's vbat IIO channel instead.
 
+config BATTERY_RP4PRO_ADC
+	tristate "Retroid Pocket 4 Pro: battery capacity from the MT6359 BATADC"
+	depends on ARCH_MEDIATEK || COMPILE_TEST
+	depends on IIO && I2C && OF
+	help
+	  Estimate the battery state of charge of the Retroid Pocket 4 Pro from
+	  the MT6359 AUXADC battery voltage and the stock battery profile
+	  (simple-battery ocv-capacity-table), with the charge state read
+	  (read only) from the MT6360 charger.  Mainline has no MT6359 fuel
+	  gauge driver.
+
 endif # POWER_SUPPLY
