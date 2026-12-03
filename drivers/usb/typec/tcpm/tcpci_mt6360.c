@@ -305,7 +305,8 @@ static const struct of_device_id __maybe_unused mt6360_tcpc_of_id[] = {
 	{ .compatible = "mediatek,mt6360-tcpc", },
 	{},
 };
-MODULE_DEVICE_TABLE(of, mt6360_tcpc_of_id);
+/* rp4pro bring-up: no modalias, loaded by hand (rp4pro_usb.config) */
+/* MODULE_DEVICE_TABLE(of, mt6360_tcpc_of_id); */
 
 static struct platform_driver mt6360_tcpc_driver = {
 	.driver = {
