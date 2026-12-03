@@ -556,3 +556,6 @@
  * here instead (GPIO18 on/off, GPIO148 held high).
  */
 #include "mt6893-retroid-rp4pro-fan-pwm.dtsi"
+
+/* CPU DVFS through MCUPM (read-only unless mediatek_cpufreq_mcupm.mode=1) */
+#include "mt6893-retroid-rp4pro-cpufreq.dtsi"
