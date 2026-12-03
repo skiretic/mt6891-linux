@@ -1,0 +1,4 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/* Retroid Pocket 4 Pro board tree with speakers and headset jack (audio
+ * stage 1), embedded by chopin-dtb.S when CONFIG_MT6893_EMBEDDED_DTB_RP4PRO_AUDIO=y. */
+#include "../boot/dts/mediatek/mt6893-retroid-rp4pro-audio.dts"

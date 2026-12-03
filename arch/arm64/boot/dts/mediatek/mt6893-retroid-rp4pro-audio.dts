@@ -1,0 +1,231 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/*
+ * Retroid Pocket 4 Pro, audio stage 1: the first-boot tree plus speakers and
+ * the 3.5 mm headset jack (rp4pro project research/audio.md).
+ *
+ * Hardware (stock fw 167, device-snapshot/live.dts + dmesg.txt + vendor
+ * audio_device.xml):
+ *  - AFE mt6885-afe-pcm@11210000 (mainline: the fork's mt8192 AFE driver,
+ *    "mediatek,mt6893-audio").
+ *  - MT6359 PMIC codec over MTKAIF.  Headphones on HPL/HPR, speaker path on
+ *    LINEOUT L ("speaker_output": LOL Mux = Playback, i.e. DAC_3RD fed by
+ *    MTKAIF ch3 = AFE ADDA_CH34).
+ *  - 2x Awinic AW87390 (chip id 0x76, "pid_76") on i2c7 0x58 / 0x5a,
+ *    analog input, no reset/enable GPIO in the stock tree; tuning comes from
+ *    the vendor ACF (aw87xxx_acf.bin, project A2076), converted to
+ *    aw87390_acf.bin for the mainline driver (tools/aw87390-acf.py).
+ *  - "mediatek,speaker_amp"@6-0034 is MediaTek's smart-PA probe stub; stock
+ *    reports mtk_spk_type 0 (no smart PA found), so no I2S amp exists.
+ *  - Headset detection: MT6359 ACCDET, EINT0, stock thresholds.
+ */
+
+#include "mt6893-retroid-rp4pro.dts"
+
+/*
+ * SCPSYS: mt6893.dtsi describes only the audio MTCMOS (power-domain@17) under
+ * this controller, so binding it switches nothing but the AFE's island.
+ */
+&{/syscon@10006000/power-controller} {
+	status = "okay";
+};
+
+&main_pmic {
+	#sound-dai-cells = <1>;
+
+	/* MT6359 codec cell (mt6359-sound); stock: dmic 2-wire, mic DCC */
+	mt6359codec: audio-codec {
+		compatible = "mediatek,mt6359-codec";
+	};
+};
+
+/*
+ * ACCDET, values from the stock tree / dmesg (mt_accdet_probe):
+ * mic_vol 8, plugout_deb 1, mic_mode 2, headset-mode-setting (same field
+ * order as mediatek,pwm-deb-setting: pwm_width 0x500, thresh 0x500, fall 1,
+ * rise 0x1f0, ...), three-key thresholds mid 80 / up 220 / down 400,
+ * internal EINT resistor.  Stock hooks irq 133 (accdet) and 134
+ * (accdet_eint0), so EINT0.
+ */
+&{/pwrap@10026000/mt6359-pmic/accdet} {
+	mediatek,mic-vol = <8>;
+	mediatek,plugout-debounce = <1>;
+	mediatek,mic-mode = <2>;
+	mediatek,pwm-deb-setting = <0x500 0x500 0x1 0x1f0 0x800 0x800 0x20
+				    0x44 0x4 0x1 0x5 0x3 0x3 0x5 0xe>;
+	mediatek,eint-num = <0>;
+	mediatek,eint-use-ext-res = <0>;
+	mediatek,key-mode = <0>;
+	mediatek,three-key-thr = <0 80 220 400>;
+};
+
+/* Speaker amplifiers (stock: clock-frequency 400 kHz, no pinctrl) */
+&i2c7 {
+	status = "okay";
+	clock-frequency = <400000>;
+
+	spk_amp0: audio-codec@58 {
+		compatible = "awinic,aw87390";
+		reg = <0x58>;
+		#sound-dai-cells = <0>;
+		awinic,audio-channel = <0>;
+		sound-name-prefix = "Spk0";
+	};
+
+	spk_amp1: audio-codec@5a {
+		compatible = "awinic,aw87390";
+		reg = <0x5a>;
+		#sound-dai-cells = <0>;
+		awinic,audio-channel = <1>;
+		sound-name-prefix = "Spk1";
+	};
+};
+
+/*
+ * MTKAIF pads, identical to the stock states (live.dts): clk GPIO214/215,
+ * MOSI data GPIO216/217, MOSI ch34 GPIO196, MISO GPIO218/219, MISO ch34
+ * GPIO199, all mode 1 when on.  These pads are PUPD/R1R0 pins in the
+ * mainline mt6893 table, so a pull needs an explicit R1R0 argument (a plain
+ * bias-pull-down is rejected with "Invalid pull argument", cf. msdc1).
+ */
+&pio {
+	aud_clk_mosi_off: aud-clk-mosi-off {
+		pins-mosi-clk {
+			pinmux = <0xd600>, <0xd700>;
+			input-enable;
+			bias-pull-down = <MTK_PUPD_SET_R1R0_01>;
+		};
+	};
+
+	aud_clk_mosi_on: aud-clk-mosi-on {
+		pins-mosi-clk {
+			pinmux = <0xd601>, <0xd701>;
+			input-schmitt-enable;
+			bias-disable;
+		};
+	};
+
+	aud_dat_mosi_off: aud-dat-mosi-off {
+		pins-mosi-dat {
+			pinmux = <0xd800>, <0xd900>;
+			input-enable;
+			bias-pull-down = <MTK_PUPD_SET_R1R0_01>;
+		};
+	};
+
+	aud_dat_mosi_on: aud-dat-mosi-on {
+		pins-mosi-dat {
+			pinmux = <0xd801>, <0xd901>;
+			input-schmitt-enable;
+			bias-disable;
+		};
+	};
+
+	aud_dat_mosi_ch34_off: aud-dat-mosi-ch34-off {
+		pins-mosi-ch34 {
+			pinmux = <0xc400>;
+			input-enable;
+			bias-pull-down = <MTK_PUPD_SET_R1R0_01>;
+		};
+	};
+
+	aud_dat_mosi_ch34_on: aud-dat-mosi-ch34-on {
+		pins-mosi-ch34 {
+			pinmux = <0xc401>;
+			input-schmitt-enable;
+			bias-disable;
+		};
+	};
+
+	aud_dat_miso_off: aud-dat-miso-off {
+		pins-miso-dat0 {
+			pinmux = <0xda00>;
+			input-enable;
+			bias-pull-down = <MTK_PUPD_SET_R1R0_01>;
+		};
+		pins-miso-dat1 {
+			pinmux = <0xdb00>;
+			input-enable;
+			bias-disable;
+		};
+	};
+
+	aud_dat_miso_on: aud-dat-miso-on {
+		pins-miso-dat {
+			pinmux = <0xda01>, <0xdb01>;
+			input-schmitt-enable;
+			bias-disable;
+		};
+	};
+
+	aud_dat_miso_ch34_off: aud-dat-miso-ch34-off {
+		pins-miso-ch34 {
+			pinmux = <0xc700>;
+			input-enable;
+			bias-pull-down = <MTK_PUPD_SET_R1R0_01>;
+		};
+	};
+
+	aud_dat_miso_ch34_on: aud-dat-miso-ch34-on {
+		pins-miso-ch34 {
+			pinmux = <0xc701>;
+			input-schmitt-enable;
+			bias-disable;
+		};
+	};
+};
+
+/ {
+	sound: sound {
+		compatible = "retroid,rp4pro-sound";
+		model = "rp4pro";
+		mediatek,platform = <&{/syscon@11210000/audio-controller}>;
+		mediatek,accdet = <&{/pwrap@10026000/mt6359-pmic/accdet}>;
+
+		pinctrl-names = "aud_clk_mosi_off", "aud_clk_mosi_on",
+				"aud_dat_mosi_off", "aud_dat_mosi_on",
+				"aud_dat_mosi_ch34_off", "aud_dat_mosi_ch34_on",
+				"aud_dat_miso_off", "aud_dat_miso_on",
+				"aud_dat_miso_ch34_off", "aud_dat_miso_ch34_on";
+		pinctrl-0 = <&aud_clk_mosi_off>;
+		pinctrl-1 = <&aud_clk_mosi_on>;
+		pinctrl-2 = <&aud_dat_mosi_off>;
+		pinctrl-3 = <&aud_dat_mosi_on>;
+		pinctrl-4 = <&aud_dat_mosi_ch34_off>;
+		pinctrl-5 = <&aud_dat_mosi_ch34_on>;
+		pinctrl-6 = <&aud_dat_miso_off>;
+		pinctrl-7 = <&aud_dat_miso_on>;
+		pinctrl-8 = <&aud_dat_miso_ch34_off>;
+		pinctrl-9 = <&aud_dat_miso_ch34_on>;
+
+		aux-devs = <&spk_amp0>, <&spk_amp1>;
+
+		/*
+		 * Both amplifiers hang off the mono LINEOUT L (stock
+		 * "speaker_output" enables nothing else).  Which amp is the
+		 * left/right speaker is not known yet.
+		 */
+		audio-routing =
+			"Headphones", "Headphone L",
+			"Headphones", "Headphone R",
+			"Spk0 IN", "LINEOUT L",
+			"Spk1 IN", "LINEOUT L",
+			"Speakers", "Spk0 OUT",
+			"Speakers", "Spk1 OUT";
+
+		dai-link-0 {
+			link-name = "ADDA_BE";
+
+			codec {
+				sound-dai = <&main_pmic 0>;
+			};
+		};
+
+		dai-link-1 {
+			link-name = "ADDA_CH34_BE";
+
+			codec {
+				sound-dai = <&main_pmic 1>;
+			};
+		};
+	};
+};
