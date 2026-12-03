@@ -32,6 +32,17 @@
 	status = "okay";
 };
 
+/*
+ * ADDA DL digital gain default: 8000 of 65535 (about -18 dB) instead of the
+ * driver's 63311 (-0.3 dB).  The speakers sit on the HP buffer and are too
+ * loud even at the quietest HP PGA step (Headset Volume 18 = -10 dB, run 12,
+ * owner).  ADDA_DL_GAIN still changes it at runtime and now keeps its value
+ * across streams.
+ */
+&{/syscon@11210000/audio-controller} {
+	mediatek,adda-dl-gain = <8000>;
+};
+
 &main_pmic {
 	#sound-dai-cells = <1>;
 
