@@ -214,6 +214,54 @@ static bool ufshcd_wp_lba_ok(struct ufs_hba *hba, struct scsi_cmnd *cmd,
 	return nr_blocks - 1 <= wp_last_lba - lba;
 }
 
+/* The one LU that has a data write window (stage 2); none by default. */
+static bool ufshcd_wp_lun_writable(struct ufs_hba *hba, u64 lun)
+{
+	return wp_lun >= 0 && lun == (u64)wp_lun && lun < 32 &&
+	       (hba->wp_lu_ok & BIT(lun)) && wp_last_lba &&
+	       wp_last_lba >= wp_first_lba;
+}
+
+/*
+ * Report Write Protect in every MODE SENSE header of an LU without a write
+ * window, so sd marks the disk read-only (set_disk_ro): opens for write
+ * then fail with EACCES/EROFS before anything reaches this driver, and
+ * BLKROSET cannot clear a disk-level read-only flag.  Runs after the DMA
+ * unmap, on the data the device returned.
+ */
+static void ufshcd_wp_mode_sense_fixup(struct ufs_hba *hba,
+				       struct scsi_cmnd *cmd)
+{
+	u8 hdr[4];
+	unsigned int off;
+	int resid = scsi_get_resid(cmd);
+
+	if (!wp_guard || cmd->result)
+		return;
+
+	switch (cmd->cmnd[0]) {
+	case MODE_SENSE:
+		off = 2;	/* device-specific parameter, bit 7 = WP */
+		break;
+	case MODE_SENSE_10:
+		off = 3;
+		break;
+	default:
+		return;
+	}
+
+	if (ufshcd_wp_lun_writable(hba, cmd->device->lun))
+		return;
+	if (resid < 0 || scsi_bufflen(cmd) < (unsigned int)resid + off + 1)
+		return;
+	if (scsi_sg_copy_to_buffer(cmd, hdr, off + 1) != off + 1)
+		return;
+	if (hdr[off] & 0x80)
+		return;
+	hdr[off] |= 0x80;
+	scsi_sg_copy_from_buffer(cmd, hdr, off + 1);
+}
+
 static bool ufshcd_wp_scsi_allowed(struct ufs_hba *hba, struct scsi_cmnd *cmd)
 {
 	const u8 *cdb = cmd->cmnd;
@@ -230,7 +278,6 @@ static bool ufshcd_wp_scsi_allowed(struct ufs_hba *hba, struct scsi_cmnd *cmd)
 	case START_STOP:
 	case READ_CAPACITY:
 	case READ_10:
-	case SYNCHRONIZE_CACHE:
 	case READ_BUFFER:
 	case MODE_SENSE_10:
 	case READ_16:
@@ -240,6 +287,10 @@ static bool ufshcd_wp_scsi_allowed(struct ufs_hba *hba, struct scsi_cmnd *cmd)
 	case MAINTENANCE_IN:
 	case READ_12:
 		return true;
+	case SYNCHRONIZE_CACHE:
+	case SYNCHRONIZE_CACHE_16:
+		/* nothing to flush where nothing can be written */
+		return ufshcd_wp_lun_writable(hba, cmd->device->lun);
 	case WRITE_10:
 		return ufshcd_wp_lba_ok(hba, cmd, get_unaligned_be32(&cdb[2]),
 					get_unaligned_be16(&cdb[7]));
@@ -6103,6 +6154,7 @@ void ufshcd_compl_one_cqe(struct ufs_hba *hba, int task_tag,
 		ufshcd_add_command_trace(hba, cmd, UFS_CMD_COMP);
 		cmd->result = ufshcd_transfer_rsp_status(hba, cmd, cqe);
 		ufshcd_release_scsi_cmd(hba, cmd);
+		ufshcd_wp_mode_sense_fixup(hba, cmd);
 	} else {
 		if (cqe) {
 			ocs = cqe->overall_status & MASK_OCS;
@@ -10805,6 +10857,18 @@ static int ufshcd_wl_suspend(struct device *dev)
 	ktime_t start = ktime_get();
 
 	hba = shost_priv(sdev->host);
+
+	/*
+	 * rp4pro bring-up: the UFS low-power paths (SSU sleep/powerdown, link
+	 * hibern8, vendor rail and M-PHY handling) are untested on this board;
+	 * refuse system sleep while the host is bound.
+	 */
+	if (IS_ENABLED(CONFIG_SCSI_UFS_RP4PRO_RO_LOCK)) {
+		dev_warn(hba->dev,
+			 "rp4pro ro lock: refusing system suspend while UFS is bound (rmmod ufs-mediatek first)\n");
+		return -EBUSY;
+	}
+
 	down(&hba->host_sem);
 
 	if (pm_runtime_suspended(dev))
@@ -11401,8 +11465,10 @@ int ufshcd_init(struct ufs_hba *hba, void __iomem *mmio_base, unsigned int irq)
 		hba->ahit = 0;
 	}
 	dev_info(hba->dev,
-		 "write guard %s (lun %d lba %llu..%llu), conservative pm %s, caps 0x%x\n",
-		 wp_guard ? "on" : "OFF", wp_lun, wp_first_lba, wp_last_lba,
+		 "write guard %s%s (lun %d lba %llu..%llu), conservative pm %s, caps 0x%x\n",
+		 wp_guard ? "on" : "OFF",
+		 IS_ENABLED(CONFIG_SCSI_UFS_RP4PRO_RO_LOCK) ? " LOCKED" : "",
+		 wp_lun, wp_first_lba, wp_last_lba,
 		 conservative_pm ? "on" : "off", hba->caps);
 
 	/* Read capabilities registers */
@@ -11792,6 +11858,20 @@ static int __init ufshcd_core_init(void)
 	int ret;
 
 	ufshcd_check_header_layout();
+
+	if (IS_ENABLED(CONFIG_SCSI_UFS_RP4PRO_RO_LOCK)) {
+		if (!wp_guard || !conservative_pm || wp_lun != -1 ||
+		    wp_first_lba || wp_last_lba)
+			pr_warn("ufshcd_core: rp4pro ro lock: ignoring wp_guard=%d conservative_pm=%d wp_lun=%d lba %llu..%llu\n",
+				wp_guard, conservative_pm, wp_lun,
+				wp_first_lba, wp_last_lba);
+		wp_guard = true;
+		conservative_pm = true;
+		wp_lun = -1;
+		wp_first_lba = 0;
+		wp_last_lba = 0;
+		pr_info("ufshcd_core: rp4pro ro lock: write guard locked on, no write window\n");
+	}
 
 	ufs_debugfs_init();
 
