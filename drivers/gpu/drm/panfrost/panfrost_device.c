@@ -3,6 +3,7 @@
 /* Copyright 2019 Linaro, Ltd, Rob Herring <robh@kernel.org> */
 
 #include <linux/clk.h>
+#include <linux/clk-provider.h>
 #include <linux/io.h>
 #include <linux/of.h>
 #include <linux/of_address.h>
@@ -74,6 +75,100 @@ unsigned long panfrost_mt6893_pll_rate(struct panfrost_device *pfdev)
 	return clk_get_rate(chopin_core_pll);
 }
 
+/*
+ * rp4pro image 20 (research/gpu-bringup.md s12): how a retune reaches the
+ * hardware.
+ *
+ * The mainline MT6893 topckgen registers a clock notifier on mfg_sel
+ * (clk_mt6893_reg_mfg_mux_notifier, the upstream MT8183/MT8192 scheme): on
+ * PRE_RATE_CHANGE it writes the mux to clk26m, on POST_RATE_CHANGE it
+ * writes back the parent it found.  The clock core sends those two events
+ * for clk_set_parent() as well, so the explicit park below (clk_switch=0,
+ * images 12-19) does not park: PRE moves the mux to clk26m, the core
+ * selects clk26m and drops mfg_sel's prepare/enable count on mfgpll, which
+ * powers the PLL down (mtk_pll_unprepare: en=0, ISO, PWR_ON=0), and POST
+ * puts the hardware mux straight back on mfgpll.  The GPU, jobs in flight,
+ * then sits on a powered-off PLL while it is reprogrammed, and the next
+ * clk_set_parent() powers the PLL up again (mtk_pll_prepare, 20 us lock).
+ * The same mechanism froze the SoC with l2_slow_pwr=1 (GPU register
+ * access right after the "park").
+ *
+ * clk_switch=1 (default): only clk_set_rate(mfgpll).  mfg_sel stays its
+ * child, so the PLL stays powered, the notifier bypasses the GPU to 26 MHz
+ * for the relock (pcw/postdiv write + 20 us) and returns it to mfgpll.
+ * That is the upstream MediaTek path and, apart from the parking parent
+ * (vendor: univpll 416 MHz, see clk_mt6893_topckgen.mfg_park_parent), the
+ * vendor gpufreq __mt_gpufreq_clock_switch() sequence.
+ * clk_switch=0: the images 12-19 behaviour, for A/B only.
+ */
+static int panfrost_clk_switch = 1;
+module_param_named(clk_switch, panfrost_clk_switch, int, 0644);
+MODULE_PARM_DESC(clk_switch, "MT6893 GPU retune: 1 = mfgpll rate change through the mfg_sel notifier (default), 0 = legacy explicit park (powers mfgpll down under the GPU; A/B only)");
+
+/*
+ * Diagnostic: log the hardware state of mfg_sel (topckgen CLK_CFG 0x060
+ * [9:8] parent, bit 15 gate) and mfgpll (CON0 0x268 bit 0 enable, CON3
+ * 0x274 bit 0 PWR_ON, bit 1 ISO) at the parked point of the first
+ * clk_trace retunes.  Read-only.  0 = off.
+ */
+static int panfrost_clk_trace = 6;
+module_param_named(clk_trace, panfrost_clk_trace, int, 0644);
+MODULE_PARM_DESC(clk_trace, "Log mfg_sel/mfgpll hardware state at the parked point of this many more GPU retunes (diagnostic)");
+
+#define MT6893_TOPCKGEN_PA	0x10000000
+#define MT6893_APMIXED_PA	0x1000c000
+static void __iomem *mt6893_topck_io;
+static void __iomem *mt6893_apmixed_io;
+static struct notifier_block mt6893_pll_nb;
+static bool mt6893_pll_nb_on;
+
+static void mt6893_clk_trace(struct panfrost_device *pfdev, const char *where)
+{
+	u32 cfg, con0, con1, con3;
+
+	if (!mt6893_topck_io || !mt6893_apmixed_io ||
+	    READ_ONCE(panfrost_clk_trace) <= 0)
+		return;
+	WRITE_ONCE(panfrost_clk_trace, READ_ONCE(panfrost_clk_trace) - 1);
+	cfg = readl(mt6893_topck_io + 0x060);
+	con0 = readl(mt6893_apmixed_io + 0x268);
+	con1 = readl(mt6893_apmixed_io + 0x26c);
+	con3 = readl(mt6893_apmixed_io + 0x274);
+	dev_info(pfdev->base.dev,
+		 "clk trace (%s, clk_switch=%d): mfg_sel hw parent %u gate %u (clk core: %s); mfgpll en %u pwr_on %u iso %u postdiv /%u pcw 0x%06x\n",
+		 where, READ_ONCE(panfrost_clk_switch), (cfg >> 8) & 3,
+		 (cfg >> 15) & 1,
+		 __clk_get_name(clk_get_parent(pfdev->clock)), con0 & 1,
+		 con3 & 1, (con3 >> 1) & 1, 1U << ((con1 >> 24) & 7),
+		 con1 & 0x3fffff);
+}
+
+/* mfgpll's own POST notifier runs before mfg_sel's restores the mux. */
+static int mt6893_pll_trace_cb(struct notifier_block *nb, unsigned long event,
+			       void *data)
+{
+	if (event == POST_RATE_CHANGE && chopin_pfdev)
+		mt6893_clk_trace(chopin_pfdev, "mfgpll relocked, before mux return");
+	return NOTIFY_DONE;
+}
+
+static void mt6893_clk_trace_init(struct panfrost_device *pfdev)
+{
+	if (!of_machine_is_compatible("mediatek,mt6893") || !chopin_core_pll)
+		return;
+	mt6893_topck_io = devm_ioremap(pfdev->base.dev, MT6893_TOPCKGEN_PA, 0x100);
+	mt6893_apmixed_io = devm_ioremap(pfdev->base.dev, MT6893_APMIXED_PA, 0x400);
+	mt6893_pll_nb.notifier_call = mt6893_pll_trace_cb;
+	mt6893_pll_nb_on = !clk_notifier_register(chopin_core_pll, &mt6893_pll_nb);
+}
+
+static void mt6893_clk_trace_fini(void)
+{
+	if (mt6893_pll_nb_on)
+		clk_notifier_unregister(chopin_core_pll, &mt6893_pll_nb);
+	mt6893_pll_nb_on = false;
+}
+
 /* Also the OPP config_clks path of the MT6893 devfreq (panfrost_devfreq.c). */
 int panfrost_mt6893_set_rate(struct panfrost_device *pfdev, unsigned long hz)
 {
@@ -82,10 +177,21 @@ int panfrost_mt6893_set_rate(struct panfrost_device *pfdev, unsigned long hz)
 	if (!panfrost_mt6893_can_set_rate(pfdev))
 		return -ENODEV;
 
-	/* Park the GPU on 26 MHz so the PLL is free. */
+	if (READ_ONCE(panfrost_clk_switch)) {
+		/* Never left on clk26m by either path; repair if it was. */
+		if (!clk_is_match(clk_get_parent(pfdev->clock), chopin_core_pll)) {
+			ret = clk_set_parent(pfdev->clock, chopin_core_pll);
+			if (ret)
+				return ret;
+		}
+		return clk_set_rate(chopin_core_pll, hz);
+	}
+
+	/* Legacy: "park" the GPU on 26 MHz (see above: it does not). */
 	ret = clk_set_parent(pfdev->clock, chopin_core_slow);
 	if (ret)
 		return ret;
+	mt6893_clk_trace(pfdev, "legacy park");
 
 	ret = clk_set_rate(chopin_core_pll, hz);
 
@@ -169,6 +275,7 @@ static int panfrost_clk_init(struct panfrost_device *pfdev)
 	if (IS_ERR(chopin_core_slow))
 		chopin_core_slow = NULL;
 	chopin_pfdev = pfdev;
+	mt6893_clk_trace_init(pfdev);
 	if (device_create_file(pfdev->base.dev, &dev_attr_core_clk_rate))
 		dev_warn(pfdev->base.dev, "chopin: no core_clk_rate knob\n");
 
@@ -205,6 +312,7 @@ static int panfrost_clk_init(struct panfrost_device *pfdev)
 disable_bus_clock:
 	clk_disable_unprepare(pfdev->bus_clock);
 disable_clock:
+	mt6893_clk_trace_fini();
 	clk_disable_unprepare(pfdev->clock);
 
 	return err;
@@ -212,6 +320,7 @@ disable_clock:
 
 static void panfrost_clk_fini(struct panfrost_device *pfdev)
 {
+	mt6893_clk_trace_fini();
 	clk_disable_unprepare(pfdev->bus_ace_clock);
 	clk_disable_unprepare(pfdev->bus_clock);
 	clk_disable_unprepare(pfdev->clock);
@@ -813,18 +922,16 @@ MODULE_PARM_DESC(l2_slow_pwr, "MT6893: park the GPU clock on 26 MHz around L2 po
 
 static bool chopin_l2_slow_begin(struct panfrost_device *pfdev)
 {
-	struct devfreq *df = pfdev->pfdevfreq.devfreq;
-
 	if (!READ_ONCE(panfrost_l2_slow_pwr) || !panfrost_mt6893_can_set_rate(pfdev))
 		return false;
-	if (df)
-		mutex_lock(&df->lock);
-	if (clk_set_parent(pfdev->clock, chopin_core_slow)) {
-		if (df)
-			mutex_unlock(&df->lock);
-		return false;
-	}
-	return true;
+	/*
+	 * Image 20: this explicit park is undone by the mfg_sel clock notifier
+	 * and leaves the GPU on a powered-down mfgpll (see clk_switch above):
+	 * that was the 15g/16 probe freeze.  Refuse instead of freezing.
+	 */
+	dev_warn_once(pfdev->base.dev,
+		      "l2_slow_pwr ignored: a mfg_sel park through the clock core powers mfgpll down under the GPU (use l2_pwr_max_mhz)\n");
+	return false;
 }
 
 static void chopin_l2_slow_end(struct panfrost_device *pfdev, bool parked)
