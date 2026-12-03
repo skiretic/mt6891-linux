@@ -1,0 +1,61 @@
+// SPDX-License-Identifier: (GPL-2.0-only OR MIT)
+/*
+ * Retroid Pocket 4 Pro: USB-C port control (host mode / OTG).
+ *
+ * Stock (device-snapshot/live.dts): the port controller is the MT6360 TCPC
+ * at i2c5 0x4e (usb_type_c@4e + type_c_port0, alert on GPIO25), the role
+ * switch is the mtu3 at 11201000 (usb-role-switch, dr_mode otg), and VBUS
+ * for a sink partner is the MT6360 charger boost (mt6360_chg otg_vbus
+ * "usb-otg-vbus", 4.425-5.825 V).  USB 2.0 only: the stock extcon carries
+ * "not_support_u3" and the mtu3 runs at high-speed.
+ *
+ * Mainline mapping: mt6360-chg (otg_vbus regulator) + mt6360-tcpc under
+ * TCPM, linked to the mtu3 role switch.  TCPM then drives the data role:
+ * a PC (source, Rp) -> sink + device role (gadget unchanged), an OTG
+ * adapter or C device (Rd) -> source + host role + VBUS from the boost,
+ * nothing -> role none, which the mtu3 maps back to its default
+ * (peripheral), so the ACM/ECM gadget stays the resting state.
+ *
+ * Both drivers are modules (CONFIG_CHARGER_MT6360=m, CONFIG_TYPEC_MT6360=m);
+ * with neither loaded these nodes change nothing.
+ *
+ * PDOs as chopin's working TCPM node (5 V only, USB comm, no data-swap or
+ * dual-role flags advertised); try-power-role sink so a dual-role partner
+ * (a Mac's USB-C port) leaves this port in the device role.
+ */
+
+#include <dt-bindings/usb/pd.h>
+
+&mt6360 {
+	mt6360_chg: charger {
+		compatible = "mediatek,mt6360-chg";
+		/* driver default, stated: only 5 V is ever requested (sink-pdos) */
+		richtek,vinovp-microvolt = <6500000>;
+
+		otg_vbus: usb-otg-vbus-regulator {
+			regulator-name = "usb-otg-vbus";
+			regulator-min-microvolt = <4425000>;
+			regulator-max-microvolt = <5825000>;
+		};
+	};
+
+	tcpc {
+		compatible = "mediatek,mt6360-tcpc";
+		interrupts-extended = <&pio 25 IRQ_TYPE_LEVEL_LOW>;
+		interrupt-names = "PD_IRQB";
+		vbus-supply = <&otg_vbus>;
+		/* resolved lazily by TCPM (tcpm_role_sw_lookup, chopin) */
+		usb-role-switch = <&{/usb@11201000}>;
+
+		connector {
+			compatible = "usb-c-connector";
+			label = "USB-C";
+			data-role = "dual";
+			power-role = "dual";
+			try-power-role = "sink";
+			source-pdos = <PDO_FIXED(5000, 1000, PDO_FIXED_USB_COMM)>;
+			sink-pdos = <PDO_FIXED(5000, 3000, PDO_FIXED_USB_COMM)>;
+			op-sink-microwatt = <15000000>;
+		};
+	};
+};

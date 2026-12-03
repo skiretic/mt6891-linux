@@ -352,8 +352,11 @@
  * mtu3 gadget, chopin's approach verbatim (mt6893.dtsi usb@11201000: otg +
  * usb-role-switch defaulting to peripheral, no vbus-supply, high-speed).
  * Only the PHY reference is rewritten: the dtsi spells PHY_TYPE_USB2 as
- * "&mt6360_pmu" (whose chopin phandle happens to be 3).  No TCPC is described,
- * so the role stays at the default (peripheral).
+ * "&mt6360_pmu" (whose chopin phandle happens to be 3).  The TCPC that can
+ * move the role (mt6893-retroid-rp4pro-usbc.dtsi) is a module; until it is
+ * loaded, and whenever it reports no partner, the role stays at the default
+ * (peripheral).  No vbus-supply here on purpose: the TCPC switches VBUS, so
+ * the gadget never waits for the charger driver.
  */
 &{/usb@11201000} {
 	phys = <&u2port PHY_TYPE_USB2>;
@@ -764,3 +767,6 @@
 
 /* battery, vibrator, LEDs; inert unless rp4pro_misc.config */
 #include "mt6893-retroid-rp4pro-misc.dtsi"
+
+/* USB-C: MT6360 TCPC + TCPM role switch, OTG VBUS; inert unless the modules load */
+#include "mt6893-retroid-rp4pro-usbc.dtsi"
