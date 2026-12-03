@@ -30,6 +30,35 @@
 #define SPM_POWERON_CONFIG_EN	0x0000
 #define SPM_MFG0_PWR_CON	0x0308
 #define SPM_MFG_PWR_CON_STEP	0x0004
+#define SPM_PWR_STATUS		0x016c
+#define SPM_PWR_STATUS_2ND	0x0170
+#define SPM_DIS_PWR_CON		0x0350
+
+/*
+ * infracfg_ao bus protection of the MFG1 island (vendor clk-mt6885-pg.c,
+ * which the MT6893 kernel builds): the vendor power-on sequence releases it
+ * right after MFG1 is powered, in this order.  If a bootloader powered the
+ * GPU down with protection set, every GPU AXI access stalls until it is
+ * cleared.
+ */
+#define INFRA_PROT_EN		0x0220	/* SET 0x2a0, CLR 0x2a4 */
+#define INFRA_PROT_EN_1		0x0250	/* SET 0x2a8, CLR 0x2ac */
+#define INFRA_PROT_EN_2		0x0710	/* SET 0x714, CLR 0x718 */
+#define INFRA_PROT_EN_VDNR	0x0bb4	/* SET 0xbb8, CLR 0xbbc */
+#define INFRA_PROT_CLR		0x02a4
+#define INFRA_PROT_CLR_1	0x02ac
+#define INFRA_PROT_CLR_2	0x0718
+#define INFRA_PROT_CLR_VDNR	0x0bbc
+#define INFRA_PROT_STA1		0x0228
+#define INFRA_PROT_STA1_1	0x0258
+#define INFRA_PROT_STA1_2	0x0724
+#define INFRA_PROT_STA1_VDNR	0x0bc4
+
+#define MFG1_PROT_STEP1_0	(BIT(19) | BIT(20) | BIT(21))	/* EN_1 */
+#define MFG1_PROT_STEP1_1	(BIT(5) | BIT(6))		/* EN_2 */
+#define MFG1_PROT_STEP2_0	(BIT(21) | BIT(22))		/* EN */
+#define MFG1_PROT_STEP2_1	BIT(7)				/* EN_2 */
+#define MFG1_PROT_STEP2_2	(BIT(17) | BIT(19))		/* EN_VDNR */
 
 #define SPM_PROJECT_CODE	0xb16
 #define PWR_ON			BIT(2)
@@ -46,8 +75,62 @@
 
 struct mt6893_pg {
 	void __iomem *spm;
+	void __iomem *infra;	/* infracfg_ao, mapped shared (not requested) */
+	struct device *dev;
 	struct clk_hw_onecell_data *clk_data;
 };
+
+static void mt6893_pg_dump(struct mt6893_pg *pg, const char *when)
+{
+	int i;
+
+	dev_info(pg->dev,
+		 "%s: PWR_STATUS %08x/%08x DIS_PWR_CON %08x\n", when,
+		 readl(pg->spm + SPM_PWR_STATUS),
+		 readl(pg->spm + SPM_PWR_STATUS_2ND),
+		 readl(pg->spm + SPM_DIS_PWR_CON));
+	for (i = 0; i <= 6; i++)
+		dev_info(pg->dev, "%s: MFG%d_PWR_CON %08x\n", when, i,
+			 readl(pg->spm + SPM_MFG0_PWR_CON +
+			       i * SPM_MFG_PWR_CON_STEP));
+	if (pg->infra)
+		dev_info(pg->dev,
+			 "%s: bus prot EN %08x/%08x/%08x/%08x STA1 %08x/%08x/%08x/%08x\n",
+			 when,
+			 readl(pg->infra + INFRA_PROT_EN),
+			 readl(pg->infra + INFRA_PROT_EN_1),
+			 readl(pg->infra + INFRA_PROT_EN_2),
+			 readl(pg->infra + INFRA_PROT_EN_VDNR),
+			 readl(pg->infra + INFRA_PROT_STA1),
+			 readl(pg->infra + INFRA_PROT_STA1_1),
+			 readl(pg->infra + INFRA_PROT_STA1_2),
+			 readl(pg->infra + INFRA_PROT_STA1_VDNR));
+}
+
+/* Called with MFG1 powered.  Writes only if a MFG1 protect bit is set. */
+static void mt6893_pg_mfg1_bus_prot_release(struct mt6893_pg *pg)
+{
+	bool set;
+
+	if (!pg->infra)
+		return;
+
+	set = (readl(pg->infra + INFRA_PROT_EN) & MFG1_PROT_STEP2_0) ||
+	      (readl(pg->infra + INFRA_PROT_EN_2) &
+	       (MFG1_PROT_STEP2_1 | MFG1_PROT_STEP1_1)) ||
+	      (readl(pg->infra + INFRA_PROT_EN_VDNR) & MFG1_PROT_STEP2_2) ||
+	      (readl(pg->infra + INFRA_PROT_EN_1) & MFG1_PROT_STEP1_0);
+	if (!set)
+		return;
+
+	mt6893_pg_dump(pg, "mfg1 bus prot set");
+	writel(MFG1_PROT_STEP2_0, pg->infra + INFRA_PROT_CLR);
+	writel(MFG1_PROT_STEP2_1, pg->infra + INFRA_PROT_CLR_2);
+	writel(MFG1_PROT_STEP2_2, pg->infra + INFRA_PROT_CLR_VDNR);
+	writel(MFG1_PROT_STEP1_0, pg->infra + INFRA_PROT_CLR_1);
+	writel(MFG1_PROT_STEP1_1, pg->infra + INFRA_PROT_CLR_2);
+	mt6893_pg_dump(pg, "mfg1 bus prot released");
+}
 
 static int mt6893_pg_enable(struct clk_hw *hw)
 {
@@ -85,6 +168,9 @@ static int mt6893_pg_enable(struct clk_hw *hw)
 	       ~(PWR_CLK_DIS | PWR_ISO | PWR_SRAM_PDN), pg->spm + ctl);
 	writel(readl(pg->spm + ctl) | PWR_RST_B, pg->spm + ctl);
 	mdelay(30);
+
+	if (ctl == SPM_MFG0_PWR_CON + SPM_MFG_PWR_CON_STEP)
+		mt6893_pg_mfg1_bus_prot_release(pg);
 	return 0;
 }
 
@@ -137,6 +223,7 @@ static const char * const mt6893_pg_names[MT6893_MTCMOS_MAX] = {
 static int mt6893_pg_probe(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
+	struct resource *res;
 	struct mt6893_pg *pg;
 	int i, ret;
 
@@ -148,6 +235,17 @@ static int mt6893_pg_probe(struct platform_device *pdev)
 	pg->spm = devm_platform_ioremap_resource(pdev, 1);
 	if (IS_ERR(pg->spm))
 		return PTR_ERR(pg->spm);
+	pg->dev = dev;
+
+	/* infracfg_ao is owned by its clock driver: map it without requesting */
+	res = platform_get_resource(pdev, IORESOURCE_MEM, 0);
+	if (res)
+		pg->infra = devm_ioremap(dev, res->start, resource_size(res));
+	if (!pg->infra)
+		dev_warn(dev, "no infracfg_ao: MFG1 bus protection left alone\n");
+
+	/* Read-only snapshot of what the bootloader left (SPM is always on). */
+	mt6893_pg_dump(pg, "boot");
 
 	pg->clk_data = devm_kzalloc(dev, struct_size(pg->clk_data, hws,
 						     MT6893_MTCMOS_MAX),
