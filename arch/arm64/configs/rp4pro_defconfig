@@ -87,7 +87,7 @@ CONFIG_ARCH_ZYNQMP=y
 CONFIG_NUMA=y
 CONFIG_XEN=y
 CONFIG_COMPAT=y
-CONFIG_CMDLINE="console=ttyS0,921600n8 console=tty0 earlycon=mtk8250,mmio32,0x11002000 clk_ignore_unused pd_ignore_unused regulator_ignore_unused swiotlb=0 iommu.passthrough=1 loglevel=8 panic=0 consoleblank=0 printk.devkmsg=on fbcon=rotate:0 fbcon=font:SUN12x22 log_buf_len=4194304 rdinit=/init pstore.kmsg_bytes=262144 ramoops.mem_address=0x48090000 ramoops.mem_size=0xe0000 ramoops.record_size=0x1000 ramoops.console_size=0x40000 ramoops.ftrace_size=0x1000 ramoops.pmsg_size=0x10000 ramoops.ecc=0 rp4pro=firstboot3"
+CONFIG_CMDLINE="console=ttyS0,921600n8 console=tty0 earlycon=mtk8250,mmio32,0x11002000 clk_ignore_unused pd_ignore_unused regulator_ignore_unused swiotlb=0 iommu.passthrough=1 loglevel=8 panic=0 consoleblank=0 printk.devkmsg=on fbcon=rotate:1 fbcon=font:SUN12x22 log_buf_len=4194304 rdinit=/init pstore.kmsg_bytes=262144 ramoops.mem_address=0x48090000 ramoops.mem_size=0xe0000 ramoops.record_size=0x1000 ramoops.console_size=0x40000 ramoops.ftrace_size=0x1000 ramoops.pmsg_size=0x10000 ramoops.ecc=0 rp4pro=firstboot4"
 CONFIG_CMDLINE_FORCE=y
 # CONFIG_HIBERNATION is not set
 CONFIG_WQ_POWER_EFFICIENT_DEFAULT=y
@@ -738,7 +738,7 @@ CONFIG_BATTERY_QCOM_BATTMGR=m
 CONFIG_BATTERY_SBS=m
 CONFIG_BATTERY_BQ27XXX=y
 CONFIG_BATTERY_MAX17042=m
-CONFIG_CHARGER_MT6360=y
+# CONFIG_CHARGER_MT6360 is not set
 CONFIG_CHARGER_BQ25890=m
 CONFIG_CHARGER_BQ25980=m
 CONFIG_CHARGER_RK817=m
@@ -827,7 +827,7 @@ CONFIG_MFD_HI655X_PMIC=y
 CONFIG_MFD_MAX77620=y
 CONFIG_MFD_MAX77759=m
 CONFIG_MFD_MT6360=y
-CONFIG_MEDIATEK_MT6360_ADC=y
+# CONFIG_MEDIATEK_MT6360_ADC is not set
 CONFIG_MFD_MT6397=y
 CONFIG_MFD_SPMI_PMIC=y
 CONFIG_MFD_RK8XX_I2C=y
@@ -1244,7 +1244,7 @@ CONFIG_TYPEC=y
 CONFIG_TYPEC_TCPM=y
 CONFIG_TYPEC_TCPCI=y
 CONFIG_TYPEC_RT1711H=m
-CONFIG_TYPEC_MT6360=y
+# CONFIG_TYPEC_MT6360 is not set
 CONFIG_TYPEC_TCPCI_MAXIM=m
 CONFIG_TYPEC_FUSB302=m
 CONFIG_TYPEC_QCOM_PMIC=m
@@ -1995,3 +1995,9 @@ CONFIG_SERIAL_EARLYCON=y
 # CONFIG_DRM_SIMPLEDRM is not set
 # CONFIG_MTK_IOMMU is not set
 # CONFIG_MTK_SMI is not set
+CONFIG_EXFAT_FS=y
+CONFIG_NLS_UTF8=y
+CONFIG_MFD_MT6360=y
+CONFIG_REGULATOR_MT6360=y
+CONFIG_MMC_MTK=y
+CONFIG_SYSCON_REBOOT_MODE=y
