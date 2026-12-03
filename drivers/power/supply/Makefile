@@ -136,3 +136,4 @@ obj-$(CONFIG_FUEL_GAUGE_MM8013)	+= mm8013.o
 obj-$(CONFIG_MACSMC_POWER)	+= macsmc-power.o
 obj-$(CONFIG_CHARGER_MAX77759)	+= max77759_charger.o
 obj-$(CONFIG_CHOPIN_ADC_BATTERY)	+= chopin_adc_battery.o
+obj-$(CONFIG_BATTERY_RP4PRO_ADC)	+= rp4pro_battery.o

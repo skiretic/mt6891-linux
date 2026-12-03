@@ -1,0 +1,57 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/*
+ * Retroid Pocket 4 Pro: small board features (rp4pro project
+ * research/misc-hw.md).  Every node here is inert unless its driver is built
+ * (arch/arm64/configs/rp4pro_misc.config, all modules), and none of them
+ * writes a charger or PMIC setting at probe.
+ */
+
+#include <dt-bindings/iio/adc/mediatek,mt6359-auxadc.h>
+
+/*
+ * Battery: the stock kernel uses the MT6359 fuel gauge (gauge 3.0 + the closed
+ * fuelgauged daemon); mainline has no driver for it.  The MT6359 AUXADC
+ * BATADC channel works (FINDINGS M15: raw * 6300 / 32768 mV), so capacity is
+ * estimated from the voltage with the stock profile (rp4pro-adc-battery).
+ *
+ * ocv-capacity-table-0: stock live.dts bat_gm30 battery0_profile_t0 (100
+ * rows of DOD mAh x10 / OCV 0.1 mV / R; the five temperature tables are
+ * identical), Qmax 5080 mAh, resampled every 5 %.  charge-full-design: stock
+ * sysfs charge_full 5000000 (FINDINGS B1).  4.35 V = stock charger cv;
+ * 3.40 V = stock SHUTDOWN_GAUGE0_VOLTAGE.
+ */
+/ {
+	rp4_battery: battery {
+		compatible = "simple-battery";
+		device-chemistry = "lithium-ion-polymer";
+		charge-full-design-microamp-hours = <5000000>;
+		voltage-min-design-microvolt = <3400000>;
+		voltage-max-design-microvolt = <4350000>;
+		constant-charge-voltage-max-microvolt = <4350000>;
+		ocv-capacity-celsius = <25>;
+		ocv-capacity-table-0 = <4333000 100>, <4210000 95>, <4152000 90>,
+				       <4098000 85>, <4046000 80>, <4000000 75>,
+				       <3945000 70>, <3906000 65>, <3869000 60>,
+				       <3835000 55>, <3806000 50>, <3780000 45>,
+				       <3761000 40>, <3743000 35>, <3730000 30>,
+				       <3715000 25>, <3700000 20>, <3681000 15>,
+				       <3658000 10>, <3622000 5>, <3556000 0>;
+	};
+
+	/*
+	 * Capacity + status supply ("battery", "rp4pro-usb").  The MT6360
+	 * charger is only read (CHG_STAT 0x34a, FOD_STAT 0x3e7); its charger
+	 * cell driver stays off (it would disable BC1.2 and ILIM at probe).
+	 * The offsets correct the IR drop of a voltage estimate; first values,
+	 * to be calibrated on the device (misc-hw.md, battery test B4).
+	 */
+	battery-monitor {
+		compatible = "retroid,rp4pro-adc-battery";
+		io-channels = <&pmic_auxadc MT6359_AUXADC_BATADC>;
+		io-channel-names = "vbat";
+		monitored-battery = <&rp4_battery>;
+		retroid,charger = <&mt6360>;
+		retroid,charge-offset-microvolt = <100000>;
+		retroid,discharge-offset-microvolt = <50000>;
+	};
+};
