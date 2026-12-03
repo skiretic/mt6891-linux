@@ -299,6 +299,16 @@
 			status = "okay";
 		};
 	};
+
+	/*
+	 * Power off as stock: mt6358_power_off clears MT6359 RG_PWRHOLD (0xa08
+	 * bit 0) through the PMIC wrapper; PSCI SYSTEM_OFF stays as fallback.
+	 * research/poweroff.md.
+	 */
+	pmic-poweroff {
+		compatible = "mediatek,mt6359-pwrc";
+		mediatek,pwrap-pmic = <&main_pmic>;
+	};
 };
 
 /* ---------------------------------------------------------------- console */
