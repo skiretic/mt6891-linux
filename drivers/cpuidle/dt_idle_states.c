@@ -80,6 +80,15 @@ static int init_state_node(struct cpuidle_state *idle_state,
 	if (of_property_read_bool(state_node, "local-timer-stop"))
 		idle_state->flags |= CPUIDLE_FLAG_TIMER_STOP;
 	/*
+	 * rp4pro: a state marked "linux,cpuidle-default-off" is registered
+	 * but starts disabled (CPUIDLE_FLAG_OFF); user space enables it with
+	 * /sys/devices/system/cpu/cpuN/cpuidle/stateM/disable = 0.  Lets a
+	 * board ship firmware idle states that were never run under this
+	 * kernel without risking a hang before user space is up.
+	 */
+	if (of_property_read_bool(state_node, "linux,cpuidle-default-off"))
+		idle_state->flags |= CPUIDLE_FLAG_OFF;
+	/*
 	 * TODO:
 	 *	replace with kstrdup and pointer assignment when name
 	 *	and desc become string pointers
