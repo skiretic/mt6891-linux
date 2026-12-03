@@ -677,3 +677,6 @@
 		touchscreen-inverted-x;
 	};
 };
+
+/* Wi-Fi / BT (consys + wifi + carve-outs); inert unless rp4pro_wifi.config */
+#include "mt6893-retroid-rp4pro-wifi.dtsi"
