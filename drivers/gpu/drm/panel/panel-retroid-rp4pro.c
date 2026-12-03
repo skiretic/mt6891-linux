@@ -31,9 +31,13 @@
  *
  * Bootloader handoff: LK initialises the panel and leaves it scanning out.  If
  * the reset line is found driven and deasserted at probe, the panel is taken
- * over as prepared and enabled (regulator references are taken to match), so
- * the first modeset does not run the reset + init sequence on a live panel and
- * the first blank really powers it down.
+ * over as prepared and enabled, so the first modeset does not run the reset +
+ * init sequence on a live panel and the first blank really powers it down.
+ * The adopted state holds no regulator reference (the rails are boot-on and
+ * the forced cmdline carries regulator_ignore_unused): the first unprepare
+ * takes them just before releasing them, and a remove() before that (the DSI
+ * host deferring and unregistering) leaves the panel exactly as LK left it,
+ * so the next probe adopts it again.
  */
 
 #include <linux/delay.h>
@@ -72,6 +76,8 @@ struct rp4pro_panel {
 	struct regulator_bulk_data supplies[RP4PRO_NUM_SUPPLIES];
 	struct gpio_desc *reset_gpio;
 	enum drm_panel_orientation orientation;
+	bool adopted;	/* lit by LK, no regulator reference held */
+	bool powered;	/* our regulator references are held */
 };
 
 static inline struct rp4pro_panel *to_rp4pro_panel(struct drm_panel *panel)
@@ -272,6 +278,7 @@ static int rp4pro_power_on(struct rp4pro_panel *ctx)
 		goto err_vsp;
 	msleep(20);
 
+	ctx->powered = true;
 	return 0;
 
 err_vsp:
@@ -294,6 +301,7 @@ static void rp4pro_power_off(struct rp4pro_panel *ctx)
 	regulator_disable(s[RP4PRO_VSP].consumer);
 	regulator_disable(s[RP4PRO_VDDI].consumer);
 	regulator_disable(s[RP4PRO_VCI].consumer);
+	ctx->powered = false;
 }
 
 static int rp4pro_prepare(struct drm_panel *panel)
@@ -323,6 +331,17 @@ static int rp4pro_unprepare(struct drm_panel *panel)
 {
 	struct rp4pro_panel *ctx = to_rp4pro_panel(panel);
 	struct mipi_dsi_multi_context dsi_ctx = { .dsi = ctx->dsi };
+	int ret;
+
+	if (ctx->adopted) {
+		/* rails are on since LK; this only makes the counts match */
+		ret = regulator_bulk_enable(RP4PRO_NUM_SUPPLIES, ctx->supplies);
+		if (ret)
+			dev_err(panel->dev, "failed to take supplies: %d\n", ret);
+		else
+			ctx->powered = true;
+		ctx->adopted = false;
+	}
 
 	/* stock: display off, 50 ms, sleep in, 50 ms; errors are not fatal */
 	mipi_dsi_dcs_set_display_off_multi(&dsi_ctx);
@@ -330,7 +349,10 @@ static int rp4pro_unprepare(struct drm_panel *panel)
 	mipi_dsi_dcs_enter_sleep_mode_multi(&dsi_ctx);
 	mipi_dsi_msleep(&dsi_ctx, 50);
 
-	rp4pro_power_off(ctx);
+	if (ctx->powered)
+		rp4pro_power_off(ctx);
+	else
+		gpiod_set_value_cansleep(ctx->reset_gpio, 1);
 
 	return 0;
 }
@@ -399,10 +421,33 @@ static struct mtk_panel_params rp4pro_ext_params = {
 
 static struct mtk_panel_funcs rp4pro_ext_funcs;
 
+static void rp4pro_mtk_ext_unregister(void *data)
+{
+	struct mtk_panel_ctx *ext_ctx = find_panel_ctx(data);
+
+	/*
+	 * mtk_panel_ext_create() puts a devm-allocated entry on a global list
+	 * and nothing takes it off: after a remove the DSI host's next
+	 * find_panel_ext() walked freed memory (run 8a oops).
+	 */
+	if (ext_ctx) {
+		mtk_panel_remove(ext_ctx);
+		mtk_panel_detach(ext_ctx);
+	}
+}
+
 static int rp4pro_mtk_ext_register(struct rp4pro_panel *ctx)
 {
-	return mtk_panel_ext_create(&ctx->dsi->dev, &rp4pro_ext_params,
-				    &rp4pro_ext_funcs, &ctx->panel);
+	struct device *dev = &ctx->dsi->dev;
+	int ret;
+
+	ret = mtk_panel_ext_create(dev, &rp4pro_ext_params,
+				   &rp4pro_ext_funcs, &ctx->panel);
+	if (ret)
+		return ret;
+
+	return devm_add_action_or_reset(dev, rp4pro_mtk_ext_unregister,
+					&ctx->panel);
 }
 #else
 static inline int rp4pro_mtk_ext_register(struct rp4pro_panel *ctx)
@@ -413,31 +458,21 @@ static inline int rp4pro_mtk_ext_register(struct rp4pro_panel *ctx)
 
 /*
  * LK leaves the panel initialised and the reset line driven high (deasserted).
- * Adopt that state: take one reference on every supply, as prepare() would,
- * and tell the DRM panel core the panel is up.
+ * Adopt that state: tell the DRM panel core the panel is up.  No regulator
+ * reference is taken here (see the header comment).
  */
-static int rp4pro_adopt_bootloader_state(struct rp4pro_panel *ctx)
+static void rp4pro_adopt_bootloader_state(struct rp4pro_panel *ctx)
 {
-	struct device *dev = &ctx->dsi->dev;
-	int dir, val, ret;
+	if (gpiod_get_direction(ctx->reset_gpio) != GPIO_LINE_DIRECTION_OUT)
+		return;
 
-	dir = gpiod_get_direction(ctx->reset_gpio);
-	if (dir != GPIO_LINE_DIRECTION_OUT)
-		return 0;
+	if (gpiod_get_value_cansleep(ctx->reset_gpio) != 0)
+		return;
 
-	val = gpiod_get_value_cansleep(ctx->reset_gpio);
-	if (val != 0)
-		return 0;
-
-	ret = regulator_bulk_enable(RP4PRO_NUM_SUPPLIES, ctx->supplies);
-	if (ret)
-		return dev_err_probe(dev, ret, "failed to adopt supplies\n");
-
+	ctx->adopted = true;
 	ctx->panel.prepared = true;
 	ctx->panel.enabled = true;
-	dev_info(dev, "panel left on by the bootloader, adopted\n");
-
-	return 0;
+	dev_info(&ctx->dsi->dev, "panel left on by the bootloader, adopted\n");
 }
 
 static int rp4pro_probe(struct mipi_dsi_device *dsi)
@@ -484,9 +519,7 @@ static int rp4pro_probe(struct mipi_dsi_device *dsi)
 	if (ret)
 		return dev_err_probe(dev, ret, "failed to get backlight\n");
 
-	ret = rp4pro_adopt_bootloader_state(ctx);
-	if (ret)
-		return ret;
+	rp4pro_adopt_bootloader_state(ctx);
 
 	drm_panel_add(&ctx->panel);
 
@@ -506,8 +539,6 @@ static int rp4pro_probe(struct mipi_dsi_device *dsi)
 
 err_remove:
 	drm_panel_remove(&ctx->panel);
-	if (ctx->panel.prepared)
-		regulator_bulk_disable(RP4PRO_NUM_SUPPLIES, ctx->supplies);
 	return ret;
 }
 
@@ -516,11 +547,22 @@ static void rp4pro_remove(struct mipi_dsi_device *dsi)
 	struct rp4pro_panel *ctx = mipi_dsi_get_drvdata(dsi);
 	int ret;
 
-	ret = mipi_dsi_detach(dsi);
-	if (ret < 0)
-		dev_err(&dsi->dev, "failed to detach from DSI host: %d\n", ret);
+	/*
+	 * mipi_dsi_host_unregister() detaches before it unregisters us; a
+	 * second detach only WARNs.
+	 */
+	if (dsi->attached) {
+		ret = mipi_dsi_detach(dsi);
+		if (ret < 0)
+			dev_err(&dsi->dev, "failed to detach from DSI host: %d\n",
+				ret);
+	}
 
 	drm_panel_remove(&ctx->panel);
+
+	/* drop only references we took; an adopted panel stays as LK left it */
+	if (ctx->powered)
+		rp4pro_power_off(ctx);
 }
 
 static const struct of_device_id rp4pro_of_match[] = {
