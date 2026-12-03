@@ -678,5 +678,30 @@
 	};
 };
 
+/* ------------------------------------------------------------ CPU idle / suspend */
+
+/*
+ * The stock idle states (live.dts /cpus/idle-states, same params as mt6893.dtsi)
+ * carry only "mediatek,idle-state", which cpuidle-psci does not match, so until
+ * now every CPU idled in WFI only.  Add "arm,idle-state" so cpuidle-psci
+ * registers them (PSCI CPU_SUSPEND, original power_state format:
+ * bits 25:24 = level, bit 16 = power-down, low 16 = MTK state id;
+ * 0x1 cpu/cluster off, 0x2 mcusys off, 0x100 s2idle -> SPM suspend in TF-A).
+ * TF-A validate_power_state accepts level <= 1 (research/suspend.md S3).
+ *
+ * All six start DISABLED (linux,cpuidle-default-off, local dt_idle_states
+ * patch): this kernel never ran them.  Enable per state at runtime:
+ *   echo 0 > /sys/devices/system/cpu/cpuX/cpuidle/stateN/disable (each X)
+ * state1/2 = cpuoff/clusteroff, state3 = mcusysoff, state4 = s2idle
+ * (state0 = WFI).  s2idle uses the deepest ENABLED state, so the "s2idle"
+ * state must be enabled before `echo freeze > /sys/power/state` to reach SPM.
+ */
+&cpuoff_l { compatible = "mediatek,idle-state", "arm,idle-state"; linux,cpuidle-default-off; };
+&cpuoff_b { compatible = "mediatek,idle-state", "arm,idle-state"; linux,cpuidle-default-off; };
+&clusteroff_l { compatible = "mediatek,idle-state", "arm,idle-state"; linux,cpuidle-default-off; };
+&clusteroff_b { compatible = "mediatek,idle-state", "arm,idle-state"; linux,cpuidle-default-off; };
+&mcusysoff { compatible = "mediatek,idle-state", "arm,idle-state"; linux,cpuidle-default-off; };
+&s2idle { compatible = "mediatek,idle-state", "arm,idle-state"; linux,cpuidle-default-off; };
+
 /* Wi-Fi / BT (consys + wifi + carve-outs); inert unless rp4pro_wifi.config */
 #include "mt6893-retroid-rp4pro-wifi.dtsi"
