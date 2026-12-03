@@ -568,10 +568,36 @@ static int mtk_wdt_probe(struct platform_device *pdev)
 	return 0;
 }
 
+/*
+ * rp4pro: test aid for deep-sleep bring-up.  When set, a running watchdog
+ * is reloaded and LEFT RUNNING across system sleep instead of being
+ * stopped, so a hang inside s2idle/SPM resets the device after the
+ * timeout (31 s max) and the log stays in pstore.  Any sleep longer than
+ * the timeout then also resets: use it only with short RTC wakes
+ * (rtcwake -s 20).  Default off = previous behaviour.
+ */
+static bool sleep_guard;
+module_param(sleep_guard, bool, 0644);
+MODULE_PARM_DESC(sleep_guard, "Keep a running watchdog running across system sleep (test aid, default off)");
+
 static int mtk_wdt_suspend(struct device *dev)
 {
 	struct mtk_wdt_dev *mtk_wdt = dev_get_drvdata(dev);
 
+	if (sleep_guard && (watchdog_active(&mtk_wdt->wdt_dev) ||
+			    watchdog_hw_running(&mtk_wdt->wdt_dev))) {
+		dev_info(dev, "sleep guard: watchdog stays on (%u s) across sleep\n",
+			 mtk_wdt->wdt_dev.timeout);
+		mtk_wdt_ping(&mtk_wdt->wdt_dev);
+		return 0;
+	}
+
+	/*
+	 * rp4pro: also stop a watchdog that only the kernel feeds
+	 * (WDOG_HW_RUNNING after a bootloader start, no /dev/watchdog user):
+	 * the core's ping worker does not run while the system sleeps, so
+	 * the TOPRGU counter would expire and reset the device mid-suspend.
+	 */
 	if (watchdog_active(&mtk_wdt->wdt_dev) ||
 	    watchdog_hw_running(&mtk_wdt->wdt_dev))
 		mtk_wdt_stop(&mtk_wdt->wdt_dev);
