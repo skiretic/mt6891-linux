@@ -210,6 +210,15 @@ config MT6893_EMBEDDED_DTB_RP4PRO
 
 endchoice
 
+config MT6893_EMBEDDED_DTB_RP4PRO_DRM
+	bool "Retroid Pocket 4 Pro: embed the DRM display tree (stage B)"
+	depends on MT6893_EMBEDDED_DTB_RP4PRO
+	help
+	  Embed mt6893-retroid-rp4pro-drm.dts instead of the first-boot tree:
+	  the display pipeline, DSI0 and the panel are enabled for the vendor
+	  mediatek_v2 DRM driver (DRM_MEDIATEK_V2, DRM_PANEL_RETROID_RP4PRO).
+	  Leave off while the kernel must not touch LK's display pipe.
+
 config ARCH_MESON
 	bool "Amlogic Platforms"
 	help
