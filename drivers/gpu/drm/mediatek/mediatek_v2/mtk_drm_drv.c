@@ -4671,6 +4671,19 @@ static int mtk_drm_kms_init(struct drm_device *drm)
 	dma_set_max_seg_size(dma_dev, (unsigned int)DMA_BIT_MASK(32));
 
 	/*
+	 * drm->dev (the mmsys-created mediatek-drm.N.auto device) only serves
+	 * as the PRIME attachment device; allocations and scanout use
+	 * private->dma_dev.  With its default 32-bit mask, dma-direct tried
+	 * to bounce every imported buffer above 4 GiB through swiotlb, which
+	 * fails for 2 MiB segments ("swiotlb buffer is full") and would hand
+	 * the display a stale copy for small ones.  Map imports 1:1 and let
+	 * mtk_gem_prime_import_sg_table() check the scanout reach instead.
+	 */
+	ret = dma_set_mask(dma_dev, DMA_BIT_MASK(64));
+	if (ret)
+		dev_warn(dma_dev, "64-bit PRIME mapping mask: %d\n", ret);
+
+	/*
 	 * We don't use the drm_irq_install() helpers provided by the DRM
 	 * core, so we need to set this manually in order to allow the
 	 * DRM_IOCTL_WAIT_VBLANK to operate correctly.
