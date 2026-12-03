@@ -21,6 +21,7 @@
 #include <linux/input/touchscreen.h>
 #include <linux/module.h>
 #include <linux/property.h>
+#include <linux/regulator/consumer.h>
 #include <linux/unaligned.h>
 
 /* Per chip data */
@@ -302,7 +303,13 @@ static void cst3xx_touch_report(struct i2c_client *client)
 	if (err ||
 	    buf[6] != CST3XX_TOUCH_DATA_CHK_VAL ||
 	    buf[0] == CST3XX_TOUCH_DATA_CHK_VAL) {
-		dev_err(&client->dev, "cst3xx touch read failure\n");
+		dev_err_ratelimited(&client->dev, "cst3xx touch read failure\n");
+		/*
+		 * The vendor driver acknowledges the frame even when it is
+		 * invalid, so the controller can post the next one.
+		 */
+		if (!err)
+			cst3xx_finish_touch_read(client);
 		return;
 	}
 
@@ -431,6 +438,12 @@ static int hyn_probe(struct i2c_client *client)
 	ts_data->chip = device_get_match_data(&client->dev);
 	if (!ts_data->chip)
 		return -EINVAL;
+
+	/* Optional: some boards leave the rail on from the bootloader. */
+	err = devm_regulator_get_enable_optional(&client->dev, "vdd");
+	if (err && err != -ENODEV)
+		return dev_err_probe(&client->dev, err,
+				     "failed to enable vdd supply\n");
 
 	ts_data->reset_gpio = devm_gpiod_get(&client->dev,
 					     "reset", GPIOD_OUT_LOW);
