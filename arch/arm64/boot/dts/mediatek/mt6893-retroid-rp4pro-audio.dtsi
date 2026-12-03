@@ -67,6 +67,13 @@
 	mediatek,pwm-deb-setting = <0x500 0x500 0x1 0x1f0 0x800 0x800 0x20
 				    0x44 0x4 0x1 0x5 0x3 0x3 0x5 0xe>;
 	mediatek,eint-num = <0>;
+	/*
+	 * Stock mt_accdet_probe (dmesg.txt:1690-1692): e_det_m=0x4 (EINT HW
+	 * mode), mdet_en=0 (no moisture detection), e_e_res=0 (internal
+	 * resistor).  Mode 4 is also the driver default; spelled out so a
+	 * driver default change cannot silently move us off the stock mode.
+	 */
+	mediatek,eint-detect-mode = <4>;
 	mediatek,eint-use-ext-res = <0>;
 	mediatek,key-mode = <0>;
 	mediatek,three-key-thr = <0 80 220 400>;
