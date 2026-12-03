@@ -56,6 +56,7 @@ struct hynitron_ts_data {
 #define CST3XX_BOOTLDR_PROG_CMD			0xaa01a0
 #define CST3XX_BOOTLDR_PROG_CHK_REG		0x02a0
 #define CST3XX_BOOTLDR_CHK_VAL			0xac
+#define CST3XX_BOOTLDR_CHK_VAL_ALT		0x55
 
 #define CST3XX_TOUCH_DATA_PART_REG		0x00d0
 #define CST3XX_TOUCH_DATA_FULL_REG		0x07d0
@@ -193,6 +194,8 @@ static int cst3xx_firmware_info(struct i2c_client *client)
 		return -ENODEV;
 	}
 
+	dev_info(&client->dev, "cst3xx firmware version 0x%08x\n", tmp);
+
 	/*
 	 * Tests suggest cmd required to exit reading firmware regs.
 	 */
@@ -208,7 +211,7 @@ static int cst3xx_firmware_info(struct i2c_client *client)
 
 static int cst3xx_bootloader_enter(struct i2c_client *client)
 {
-	int err;
+	int err = 0;
 	u8 retry;
 	u32 tmp = 0;
 	unsigned char buf[3];
@@ -231,13 +234,20 @@ static int cst3xx_bootloader_enter(struct i2c_client *client)
 			continue;
 
 		tmp = get_unaligned(buf);
-		if (tmp == CST3XX_BOOTLDR_CHK_VAL)
+		/*
+		 * The vendor driver expects 0xac from some cst3xx parts and
+		 * 0x55 from others; accept both.
+		 */
+		if (tmp == CST3XX_BOOTLDR_CHK_VAL ||
+		    tmp == CST3XX_BOOTLDR_CHK_VAL_ALT)
 			break;
 	}
 
-	if (tmp != CST3XX_BOOTLDR_CHK_VAL) {
-		dev_err(&client->dev, "%s unable to enter bootloader mode\n",
-			__func__);
+	if (tmp != CST3XX_BOOTLDR_CHK_VAL &&
+	    tmp != CST3XX_BOOTLDR_CHK_VAL_ALT) {
+		dev_err(&client->dev,
+			"%s unable to enter bootloader mode (last err %d, val 0x%02x)\n",
+			__func__, err, tmp);
 		return -ENODEV;
 	}
 
@@ -455,15 +465,28 @@ static int hyn_probe(struct i2c_client *client)
 
 	hyn_reset_proc(client, 60);
 
-	err = ts_data->chip->bootloader_enter(client);
-	if (err < 0)
-		return err;
+	/*
+	 * Like the vendor driver, talk to the running firmware first and
+	 * only probe the bootloader when that fails (the vendor driver
+	 * does that to decide on a firmware update, which this driver does
+	 * not do).  Some parts with valid firmware do not answer the
+	 * bootloader handshake the way the cst340 does.
+	 */
+	err = ts_data->chip->firmware_info(client);
+	if (err < 0) {
+		dev_warn(&client->dev,
+			 "firmware info failed (%d), checking bootloader\n", err);
+
+		err = ts_data->chip->bootloader_enter(client);
+		if (err < 0)
+			return err;
+
+		err = ts_data->chip->firmware_info(client);
+		if (err < 0)
+			return err;
+	}
 
 	err = ts_data->chip->init_input(client);
-	if (err < 0)
-		return err;
-
-	err = ts_data->chip->firmware_info(client);
 	if (err < 0)
 		return err;
 
