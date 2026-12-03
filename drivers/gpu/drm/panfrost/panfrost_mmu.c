@@ -17,6 +17,8 @@
 #include <linux/pm_runtime.h>
 #include <linux/shmem_fs.h>
 #include <linux/sizes.h>
+#include <linux/vmalloc.h>
+#include <linux/ktime.h>
 
 #include "panfrost_device.h"
 #include "panfrost_mmu.h"
@@ -42,6 +44,47 @@ MODULE_PARM_DESC(legacy_pgtable, "Use the legacy Mali LPAE page table format for
 static bool panfrost_ptw_uncached;
 module_param_named(ptw_uncached, panfrost_ptw_uncached, bool, 0644);
 MODULE_PARM_DESC(ptw_uncached, "AArch64 page tables: walk them Non-cacheable (no GPU L2 allocation) for new contexts (diagnostic)");
+
+/*
+ * Diagnostic (rp4pro): on each of the first fault_audit unhandled faults,
+ * walk the faulting context's page table for the VA and print every
+ * descriptor twice: as the CPU sees it (cacheable linear map, what
+ * io-pgtable believes) and through a Normal Non-cacheable alias of the same
+ * page (what is in DRAM, which is what a non-coherent GPU table walk can
+ * see).  Also prints the BO at the VA (NOEXEC/heap/size) and the recent
+ * map/unmap history of that client around the VA.  0 = off.
+ */
+static int panfrost_fault_audit = 8;
+module_param_named(fault_audit, panfrost_fault_audit, int, 0644);
+MODULE_PARM_DESC(fault_audit, "Number of further unhandled GPU faults to audit (page-table walk CPU vs DRAM view, BO flags, map history); 0 = off (diagnostic)");
+
+#define PANFROST_MAP_HIST	256
+struct panfrost_map_hist {
+	u64 iova, len;
+	ktime_t t;
+	pid_t tgid;
+	u8 unmap, noexec, heap;
+};
+static struct panfrost_map_hist panfrost_map_hist[PANFROST_MAP_HIST];
+static unsigned int panfrost_map_hist_pos;
+static DEFINE_SPINLOCK(panfrost_map_hist_lock);
+
+static void panfrost_map_hist_add(struct panfrost_mmu *mmu, u64 iova, u64 len,
+				  bool unmap, struct panfrost_gem_object *bo)
+{
+	struct panfrost_map_hist *h;
+
+	spin_lock(&panfrost_map_hist_lock);
+	h = &panfrost_map_hist[panfrost_map_hist_pos++ % PANFROST_MAP_HIST];
+	h->iova = iova;
+	h->len = len;
+	h->t = ktime_get();
+	h->tgid = mmu->owner_tgid;
+	h->unmap = unmap;
+	h->noexec = bo ? bo->noexec : 0;
+	h->heap = bo ? bo->is_heap : 0;
+	spin_unlock(&panfrost_map_hist_lock);
+}
 
 #define mmu_write(dev, reg, data) writel(data, dev->iomem + reg)
 #define mmu_read(dev, reg) readl(dev->iomem + reg)
@@ -518,6 +561,8 @@ int panfrost_mmu_map(struct panfrost_gem_mapping *mapping)
 		goto err_put_pages;
 
 	mapping->active = true;
+	panfrost_map_hist_add(mapping->mmu, mapping->mmnode.start << PAGE_SHIFT,
+			      mapping->mmnode.size << PAGE_SHIFT, false, bo);
 
 	return 0;
 
@@ -559,6 +604,8 @@ void panfrost_mmu_unmap(struct panfrost_gem_mapping *mapping)
 	panfrost_mmu_flush_range(pfdev, mapping->mmu,
 				 mapping->mmnode.start << PAGE_SHIFT, len);
 	mapping->active = false;
+	panfrost_map_hist_add(mapping->mmu, mapping->mmnode.start << PAGE_SHIFT,
+			      len, true, bo);
 }
 
 static void mmu_tlb_inv_context_s1(void *cookie)
@@ -614,6 +661,111 @@ found_mmu:
 out:
 	spin_unlock(&pfdev->as_lock);
 	return mapping;
+}
+
+/* rp4pro fault audit, see panfrost_fault_audit.  Runs in the MMU IRQ thread
+ * without spinlocks held (vmap may sleep); @mmu is referenced by the caller. */
+static u64 panfrost_audit_read_nc(phys_addr_t pa, bool *ok)
+{
+	struct page *pg;
+	void *va;
+	u64 v;
+
+	*ok = false;
+	if (!pfn_valid(PHYS_PFN(pa)))
+		return 0;
+	pg = pfn_to_page(PHYS_PFN(pa));
+	va = vmap(&pg, 1, VM_MAP, pgprot_writecombine(PAGE_KERNEL));
+	if (!va)
+		return 0;
+	v = READ_ONCE(*(u64 *)(va + offset_in_page(pa)));
+	vunmap(va);
+	*ok = true;
+	return v;
+}
+
+static void panfrost_mmu_audit_fault(struct panfrost_device *pfdev,
+				     struct panfrost_mmu *mmu, int as, u64 va,
+				     u32 fault_status)
+{
+	bool legacy = (mmu->cfg.transcfg & 0xf) == AS_TRANSCFG_ADRMODE_LEGACY;
+	phys_addr_t table = mmu->cfg.transtab & GENMASK_ULL(47, 12);
+	struct panfrost_gem_mapping *mapping;
+	ktime_t now = ktime_get();
+	int lvl, n, i;
+
+	dev_err(pfdev->base.dev,
+		"audit AS%d VA 0x%llx status 0x%x: %s ttbr 0x%llx transcfg 0x%llx memattr 0x%016llx\n",
+		as, va, fault_status, legacy ? "legacy" : "AArch64",
+		(u64)mmu->cfg.transtab, (u64)mmu->cfg.transcfg, (u64)mmu->cfg.memattr);
+
+	for (lvl = 0; lvl < 4; lvl++) {
+		unsigned int idx = (va >> (39 - 9 * lvl)) & 0x1ff;
+		phys_addr_t ea = table + idx * 8;
+		u64 cpu, nc;
+		bool ok, last;
+
+		if (!pfn_valid(PHYS_PFN(ea))) {
+			dev_err(pfdev->base.dev, "audit  L%d table pa 0x%llx not RAM\n",
+				lvl, (u64)table);
+			break;
+		}
+		cpu = READ_ONCE(*(u64 *)phys_to_virt(ea));
+		nc = panfrost_audit_read_nc(ea, &ok);
+		last = lvl == 3 || (cpu & 3) != 3;
+		dev_err(pfdev->base.dev,
+			"audit  L%d [%3u] @0x%llx cpu 0x%016llx dram %s0x%016llx%s%s\n",
+			lvl, idx, (u64)ea, cpu, ok ? "" : "(unread) ", nc,
+			ok && nc != cpu ? " DIFFERS" : "",
+			!last ? "" : (cpu & 1) == 0 ? " (invalid)" :
+			lvl < 3 && (cpu & 3) == 1 ? " (block)" : " (page)");
+		if (last) {
+			if (cpu & 1)
+				dev_err(pfdev->base.dev,
+					"audit  leaf: out 0x%llx attridx %llu ap %llu sh %llu af %llu ng %llu pxn %llu uxn %llu\n",
+					cpu & GENMASK_ULL(47, 12), (cpu >> 2) & 7,
+					(cpu >> 6) & 3, (cpu >> 8) & 3, (cpu >> 10) & 1,
+					(cpu >> 11) & 1, (cpu >> 53) & 1, (cpu >> 54) & 1);
+			break;
+		}
+		table = cpu & GENMASK_ULL(47, 12);
+	}
+
+	mapping = addr_to_mapping(pfdev, as, va);
+	if (mapping) {
+		struct panfrost_gem_object *bo = mapping->obj;
+
+		dev_err(pfdev->base.dev,
+			"audit  BO VA 0x%llx-0x%llx size 0x%zx noexec %d heap %d active %d gpu_usecount %d heap_rss 0x%zx\n",
+			mapping->mmnode.start << PAGE_SHIFT,
+			(mapping->mmnode.start + mapping->mmnode.size) << PAGE_SHIFT,
+			bo->base.base.size, bo->noexec, bo->is_heap, mapping->active,
+			atomic_read(&bo->gpu_usecount), bo->heap_rss_size);
+		panfrost_gem_mapping_put(mapping);
+	} else {
+		dev_err(pfdev->base.dev, "audit  no BO mapped at the VA\n");
+	}
+
+	/* newest first, same client, overlapping or within 64 KiB */
+	spin_lock(&panfrost_map_hist_lock);
+	for (i = 0, n = 0; i < PANFROST_MAP_HIST && n < 6; i++) {
+		struct panfrost_map_hist *h = &panfrost_map_hist[
+			(panfrost_map_hist_pos - 1 - i) % PANFROST_MAP_HIST];
+
+		if (!h->len || h->tgid != mmu->owner_tgid)
+			continue;
+		if (va + SZ_64K < h->iova || va >= h->iova + h->len + SZ_64K)
+			continue;
+		n++;
+		dev_err(pfdev->base.dev,
+			"audit  hist: %s 0x%llx+0x%llx noexec %d heap %d %lld us ago\n",
+			h->unmap ? "unmap" : "map", h->iova, h->len, h->noexec,
+			h->heap, ktime_us_delta(now, h->t));
+	}
+	spin_unlock(&panfrost_map_hist_lock);
+	if (!n)
+		dev_err(pfdev->base.dev, "audit  hist: no map/unmap near the VA in the last %d events\n",
+			PANFROST_MAP_HIST);
 }
 
 #define NUM_FAULT_PAGES (SZ_2M / PAGE_SIZE)
@@ -726,6 +878,7 @@ static int panfrost_mmu_map_fault_addr(struct panfrost_device *pfdev, int as,
 		goto err_mmu_map_sg;
 
 	bomapping->active = true;
+	panfrost_map_hist_add(bomapping->mmu, addr, SZ_2M, false, bo);
 	bo->heap_rss_size += SZ_2M;
 
 	dev_dbg(pfdev->base.dev, "mapped page fault @ AS%d %llx", as, addr);
@@ -970,8 +1123,10 @@ static irqreturn_t panfrost_mmu_irq_handler_thread(int irq, void *data)
 					break;
 				}
 			}
-			if (owner)
+			if (owner) {
 				cpu_pa = owner->pgtbl_ops->iova_to_phys(owner->pgtbl_ops, addr);
+				panfrost_mmu_ctx_get(owner);
+			}
 			dev_err(pfdev->base.dev,
 				"fault AS%d VA 0x%llx status 0x%x: owner %s[%d], CPU page table %s (pa 0x%llx), %s page tables\n",
 				as, addr, fault_status,
@@ -997,6 +1152,16 @@ static irqreturn_t panfrost_mmu_irq_handler_thread(int irq, void *data)
 				exception_type, panfrost_exception_name(exception_type),
 				access_type, access_type_name(pfdev, fault_status),
 				source_id);
+
+			if (owner) {
+				if (READ_ONCE(panfrost_fault_audit) > 0) {
+					WRITE_ONCE(panfrost_fault_audit,
+						   READ_ONCE(panfrost_fault_audit) - 1);
+					panfrost_mmu_audit_fault(pfdev, owner, as, addr,
+								 fault_status);
+				}
+				panfrost_mmu_ctx_put(owner);
+			}
 
 			spin_lock(&pfdev->as_lock);
 			/* Ignore MMU interrupts on this AS until it's been
