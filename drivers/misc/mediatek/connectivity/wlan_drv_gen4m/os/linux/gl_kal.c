@@ -9452,7 +9452,7 @@ void kalUpdateCompHdlrRec(IN struct ADAPTER *prAdapter,
 		(prAdapter->u4CompRecIdx + 1) % OID_HDLR_REC_NUM;
 }
 
-#if (BUILD_QA_DBG == 1)
+#if (BUILD_QA_DBG == 1) || defined(CFG_RP4_WLAN_LOG)
 void kalPrintUTC(char *msg_buf, int msg_buf_size)
 {
 	int ret = 0;

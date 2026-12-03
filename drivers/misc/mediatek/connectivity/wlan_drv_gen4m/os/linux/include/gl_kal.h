@@ -928,7 +928,7 @@ int8_t atoi(uint8_t ch);
 
 #define kalGetTimeTick()                jiffies_to_msecs(jiffies)
 
-#if (BUILD_QA_DBG == 1)
+#if (BUILD_QA_DBG == 1) || defined(CFG_RP4_WLAN_LOG)
 #define kalPrintLogLimited(fmt, ...)					\
 ({									\
 	static DEFINE_RATELIMIT_STATE(_rs,				\
@@ -1841,7 +1841,7 @@ void kalUpdateCompHdlrRec(IN struct ADAPTER *prAdapter,
 	IN PFN_OID_HANDLER_FUNC pfnOidHandler, IN struct CMD_INFO *prCmdInfo);
 
 extern uint32_t get_wifi_standalone_log_mode(void);
-#if (BUILD_QA_DBG == 1)
+#if (BUILD_QA_DBG == 1) || defined(CFG_RP4_WLAN_LOG)
 void kalPrintLog(const char *fmt, ...);
 #endif
 

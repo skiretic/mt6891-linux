@@ -430,6 +430,8 @@ ifneq ($(TARGET_BUILD_VARIANT),user)
 else
     ccflags-y += -DBUILD_QA_DBG=0
 endif
+# rp4pro: keep DBGLOG's printk backend in the user variant (see debug.h)
+ccflags-y += -DCFG_RP4_WLAN_LOG=1
 
 ifeq ($(CONFIG_MTK_COMBO_WIFI),y)
     ccflags-y += -DCFG_WPS_DISCONNECT=1

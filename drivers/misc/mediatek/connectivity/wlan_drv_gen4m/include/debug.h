@@ -71,6 +71,14 @@
 #define BUILD_QA_DBG 0
 #endif
 
+/* rp4pro: the connectivity Makefile sets TARGET_BUILD_VARIANT=user (conninfra
+ * needs it), which makes BUILD_QA_DBG 0 and compiled kalPrint() to nothing:
+ * every DBGLOG was gone and /proc/net/wlan/dbgLevel did nothing.  Keep the
+ * printk backend (kalPrintLog) without the rest of the QA-debug code; the
+ * default level stays ERROR only.  CFG_RP4_WLAN_LOG is set in the Makefile
+ * (gl_kal.h can be parsed before this header).
+ */
+
 /* chopin: keep the per-module debug machinery compiled in; the default
  * level is ERROR only, and /proc/net/wlan/dbgLevel can raise SCN/REQ at
  * runtime while we bring scan up.  With this at 1 the proc write was a
