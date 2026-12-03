@@ -754,13 +754,18 @@
  * state1/2 = cpuoff/clusteroff, state3 = mcusysoff, state4 = s2idle
  * (state0 = WFI).  s2idle uses the deepest ENABLED state, so the "s2idle"
  * state must be enabled before `echo freeze > /sys/power/state` to reach SPM.
+ *
+ * linux,s2idle-state (local cpuidle-psci patch): s2idle enters these states
+ * with the tick frozen (->enter_s2idle), so no broadcast timer is needed and
+ * every CPU, including the hrtimer-broadcast owner, reaches the state.
+ * Still inert while the states are disabled.  research/suspend.md s8.
  */
-&cpuoff_l { compatible = "mediatek,idle-state", "arm,idle-state"; linux,cpuidle-default-off; };
-&cpuoff_b { compatible = "mediatek,idle-state", "arm,idle-state"; linux,cpuidle-default-off; };
-&clusteroff_l { compatible = "mediatek,idle-state", "arm,idle-state"; linux,cpuidle-default-off; };
-&clusteroff_b { compatible = "mediatek,idle-state", "arm,idle-state"; linux,cpuidle-default-off; };
-&mcusysoff { compatible = "mediatek,idle-state", "arm,idle-state"; linux,cpuidle-default-off; };
-&s2idle { compatible = "mediatek,idle-state", "arm,idle-state"; linux,cpuidle-default-off; };
+&cpuoff_l { compatible = "mediatek,idle-state", "arm,idle-state"; linux,cpuidle-default-off; linux,s2idle-state; };
+&cpuoff_b { compatible = "mediatek,idle-state", "arm,idle-state"; linux,cpuidle-default-off; linux,s2idle-state; };
+&clusteroff_l { compatible = "mediatek,idle-state", "arm,idle-state"; linux,cpuidle-default-off; linux,s2idle-state; };
+&clusteroff_b { compatible = "mediatek,idle-state", "arm,idle-state"; linux,cpuidle-default-off; linux,s2idle-state; };
+&mcusysoff { compatible = "mediatek,idle-state", "arm,idle-state"; linux,cpuidle-default-off; linux,s2idle-state; };
+&s2idle { compatible = "mediatek,idle-state", "arm,idle-state"; linux,cpuidle-default-off; linux,s2idle-state; };
 
 /* Wi-Fi / BT (consys + wifi + carve-outs); inert unless rp4pro_wifi.config */
 #include "mt6893-retroid-rp4pro-wifi.dtsi"
