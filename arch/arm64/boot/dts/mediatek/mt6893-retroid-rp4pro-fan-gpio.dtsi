@@ -1,0 +1,89 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/*
+ * Retroid Pocket 4 Pro fan, on/off fallback (use instead of
+ * mt6893-retroid-rp4pro-fan-pwm.dtsi when the PWM block does not work).
+ *
+ * GPIO18 (stock mid_custom fan-gpios) switches fan power through gpio-fan;
+ * GPIO148 is held as a GPIO driven high, so the fan's PWM input sees 100 %
+ * duty [INF: a 4-wire fan runs at full speed with PWM high].  Two states:
+ * 0 off, 1 on (full).  Active trip at 60 C on the four big-core LVTS zones,
+ * 10 C hysteresis so it does not chatter (on at 60, off below 50).
+ */
+
+/ {
+	fan: gpio-fan {
+		compatible = "gpio-fan";
+		gpios = <&pio 18 GPIO_ACTIVE_HIGH>;
+		gpio-fan,speed-map = <0 0>, <5000 1>;	/* rpm is nominal */
+		#cooling-cells = <2>;
+	};
+};
+
+&pio {
+	fan-pwm-high-hog {
+		gpio-hog;
+		gpios = <148 GPIO_ACTIVE_HIGH>;
+		output-high;
+		line-name = "fan-pwm-full";
+	};
+};
+
+&{/thermal-zones/cpu-big0-thermal/trips} {
+	cpu_big0_fan_on: trip-fan-on {
+		temperature = <60000>;
+		hysteresis = <10000>;
+		type = "active";
+	};
+};
+
+&{/thermal-zones/cpu-big0-thermal/cooling-maps} {
+	map-fan-on {
+		trip = <&cpu_big0_fan_on>;
+		cooling-device = <&fan 1 1>;
+	};
+};
+
+&{/thermal-zones/cpu-big1-thermal/trips} {
+	cpu_big1_fan_on: trip-fan-on {
+		temperature = <60000>;
+		hysteresis = <10000>;
+		type = "active";
+	};
+};
+
+&{/thermal-zones/cpu-big1-thermal/cooling-maps} {
+	map-fan-on {
+		trip = <&cpu_big1_fan_on>;
+		cooling-device = <&fan 1 1>;
+	};
+};
+
+&{/thermal-zones/cpu-big2-thermal/trips} {
+	cpu_big2_fan_on: trip-fan-on {
+		temperature = <60000>;
+		hysteresis = <10000>;
+		type = "active";
+	};
+};
+
+&{/thermal-zones/cpu-big2-thermal/cooling-maps} {
+	map-fan-on {
+		trip = <&cpu_big2_fan_on>;
+		cooling-device = <&fan 1 1>;
+	};
+};
+
+&{/thermal-zones/cpu-big3-thermal/trips} {
+	cpu_big3_fan_on: trip-fan-on {
+		temperature = <60000>;
+		hysteresis = <10000>;
+		type = "active";
+	};
+};
+
+&{/thermal-zones/cpu-big3-thermal/cooling-maps} {
+	map-fan-on {
+		trip = <&cpu_big3_fan_on>;
+		cooling-device = <&fan 1 1>;
+	};
+};
