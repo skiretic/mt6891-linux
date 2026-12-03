@@ -147,6 +147,7 @@ struct mt8192_afe_private {
 	int mtkaif_dmic;
 	int mtkaif_dmic_ch34;
 	int mtkaif_adda6_only;
+	unsigned int adda_dl_gain;
 
 	/* mck */
 	int mck_rate[MT8192_MCK_NUM];
