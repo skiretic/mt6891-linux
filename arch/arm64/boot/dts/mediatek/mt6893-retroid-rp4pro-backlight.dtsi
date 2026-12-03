@@ -1,0 +1,41 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/*
+ * Retroid Pocket 4 Pro, display stage A: backlight control only.
+ *
+ * LK leaves disp_pwm0 running (backlight lit) and the display pipe scanning
+ * its framebuffer (simplefb).  This takes over only the PWM: no DSI, OVL,
+ * mmsys, SMI or power-domain node is enabled here, so the scanout LK set up is
+ * not touched.  Sources (rp4pro project): research/display-bringup.md.
+ *
+ * - Stock binds pwm-mtk-disp to "mediatek,mt6885-disp-pwm"; its match data is
+ *   {en BIT(0), con0 0x18, con1 0x1c, commit 0x0c} (decoded from the stock
+ *   kernel image), which mainline now carries as mt6885_pwm_data.
+ * - The dtsi's clock specifiers (infracfg_ao 0x37, topckgen 0x27/0x8a) are not
+ *   disp_pwm clocks in this tree's numbering; use the named ones.
+ * - Stock backlight: pwms = <&disp_pwm 0 39385> (25.4 kHz), 0..255 levels.
+ * - LK programs commit at 0x0c (expdb LK log "[DISP][PWM] set reg[0x1100e00c]")
+ *   and its CON_0/CON_1 read back as 0, so get_state cannot recover the duty.
+ */
+
+&disp_pwm {
+	compatible = "mediatek,mt6885-disp-pwm";
+	clocks = <&infracfg_ao CLK_INFRA_AO_DISP_PWM>,
+		 <&topckgen CLK_TOP_DISP_PWM_SEL>;
+	clock-names = "main", "mm";
+	status = "okay";
+};
+
+/ {
+	backlight: backlight {
+		compatible = "pwm-backlight";
+		pwms = <&disp_pwm 0 39385>;
+		brightness-levels = <0 255>;
+		num-interpolated-steps = <255>;
+		/*
+		 * LK leaves level 255: CON_1 = 0x03ff03ff (1023/1024 duty) on
+		 * disp_pwm_sel = clk26m, i.e. 26 MHz / 1024 = 39385 ns.  Keep
+		 * it so the handoff shows no step; userspace dims from here.
+		 */
+		default-brightness-level = <255>;
+	};
+};
