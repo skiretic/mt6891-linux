@@ -5,17 +5,18 @@
  * Everything on this board is analog behind the MT6359 PMIC codec; the AFE
  * talks to the PMIC over MTKAIF only, no I2S amplifier is involved:
  *
- *   AFE DL1 -> ADDA      (MTKAIF ch1/2) -> MT6359 DACL/DACR -> HP Mux -> jack
- *   AFE DL1 -> ADDA_CH34 (MTKAIF ch3)   -> MT6359 DAC_3RD   -> LOL Mux
- *           -> LINEOUT L -> 2x Awinic AW87390 (i2c7 0x58/0x5a) -> speakers
+ *   AFE DL1 -> ADDA (MTKAIF ch1/2) -> MT6359 DACL/DACR -> HP Mux -> HPL/HPR
+ *     HPL/HPR -> 3.5 mm jack
+ *     HPL/HPR -> 2x Awinic AW87390 (analog in, I2C control) -> speakers
  *
- * The stock Android HAL selects exactly these paths ("speaker_output":
- * DAC In Mux = Normal Path, LOL Mux = Playback; "headphone_output":
- * HPL/HPR Mux = Audio Playback, vendor audio_device.xml).  The AW87390s are
- * analog-input class-K amplifiers: they are only switched and tuned over
- * I2C (aw87390 driver + ACF profile), so they hang off the card as aux
- * devices and are powered by DAPM through the "LINEOUT L" route given in
- * the device tree.
+ * The stock HAL is built with MTK_AUDIO_SPEAKER_PATH = int_hp_buf
+ * (SPK_PATH_HP): the speakers are fed from the headphone buffer, not from
+ * LINEOUT L ("speaker_output" in audio_device.xml is unused on this board).
+ * The AW87390s are only switched and tuned over I2C (aw87390 driver + ACF
+ * profile), so they hang off the card as aux devices and are powered by
+ * DAPM through the "Headphone L/R Ext Spk Amp" routes given in the device
+ * tree.  The ADDA_CH34 link (MTKAIF ch3 -> DAC_3RD -> LINEOUT L) is kept
+ * for completeness but drives nothing on this board.
  *
  * Headset detection is the MT6359 ACCDET block (mediatek,accdet).
  *
@@ -187,7 +188,7 @@ static struct snd_soc_dai_link rp4pro_dai_links[] = {
 	},
 	/* Back ends */
 	{
-		/* MTKAIF ch1/2 -> MT6359 AIF1 -> DACL/DACR -> headphones */
+		/* MTKAIF ch1/2 -> AIF1 -> DACL/DACR -> HPL/HPR (jack + amps) */
 		.name = "ADDA_BE",
 		.no_pcm = 1,
 		.playback_only = 1,
@@ -197,7 +198,7 @@ static struct snd_soc_dai_link rp4pro_dai_links[] = {
 		SND_SOC_DAILINK_REG(adda),
 	},
 	{
-		/* MTKAIF ch3/4 -> MT6359 AIF2 -> DAC_3RD -> LINEOUT L -> amps */
+		/* MTKAIF ch3/4 -> AIF2 -> DAC_3RD -> LINEOUT L (unused) */
 		.name = "ADDA_CH34_BE",
 		.no_pcm = 1,
 		.playback_only = 1,

@@ -8,9 +8,13 @@
  * audio_device.xml):
  *  - AFE mt6885-afe-pcm@11210000 (mainline: the fork's mt8192 AFE driver,
  *    "mediatek,mt6893-audio").
- *  - MT6359 PMIC codec over MTKAIF.  Headphones on HPL/HPR, speaker path on
- *    LINEOUT L ("speaker_output": LOL Mux = Playback, i.e. DAC_3RD fed by
- *    MTKAIF ch3 = AFE ADDA_CH34).
+ *  - MT6359 PMIC codec over MTKAIF.  Headphones AND speakers on HPL/HPR:
+ *    the stock HAL is built with MTK_AUDIO_SPEAKER_PATH = int_hp_buf /
+ *    SPK_PATH_HP (vendor etc/audio_param/AudioParamOptions.xml), i.e. the
+ *    speaker amps take their input from the headphone buffer and the stock
+ *    speaker gain table is the HP PGA table.  The "speaker_output" (LOL Mux)
+ *    entry in audio_device.xml is unused on this board; LINEOUT L drives
+ *    nothing (run 11: LOL path fully powered, amps on, silence).
  *  - 2x Awinic AW87390 (chip id 0x76, "pid_76") on i2c7 0x58 / 0x5a,
  *    analog input, no reset/enable GPIO in the stock tree; tuning comes from
  *    the vendor ACF (aw87xxx_acf.bin, project A2076), converted to
@@ -199,15 +203,16 @@
 		aux-devs = <&spk_amp0>, <&spk_amp1>;
 
 		/*
-		 * Both amplifiers hang off the mono LINEOUT L (stock
-		 * "speaker_output" enables nothing else).  Which amp is the
-		 * left/right speaker is not known yet.
+		 * Stock int_hp_buf: the amps sit on the MT6359 headphone
+		 * buffer (HPL/HPR), in parallel with the 3.5 mm jack; the
+		 * jack pins switch "Speakers" off on plug.  Which amp is on
+		 * HPL vs HPR is not proven yet (play a left-only file).
 		 */
 		audio-routing =
 			"Headphones", "Headphone L",
 			"Headphones", "Headphone R",
-			"Spk0 IN", "LINEOUT L",
-			"Spk1 IN", "LINEOUT L",
+			"Spk0 IN", "Headphone L Ext Spk Amp",
+			"Spk1 IN", "Headphone R Ext Spk Amp",
 			"Speakers", "Spk0 OUT",
 			"Speakers", "Spk1 OUT";
 
