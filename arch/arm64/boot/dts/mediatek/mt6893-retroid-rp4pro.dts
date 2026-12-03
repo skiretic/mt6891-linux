@@ -492,17 +492,57 @@
 	/delete-property/ memory-region;
 };
 
-/*
- * SPMI / MT6315: the CPU/GPU/VCORE bucks.  Slave ids on the RP4 (6/7/3) are
- * not yet checked against chopin; a wrong mapping would let the regulator core
- * move a CPU rail.  Off: CPUs stay at LK's operating point.
- */
-&spmi_bus {
-	status = "disabled";
-};
-
 /* display/MM: left exactly as LK programmed it (see the generated list) */
 #include "mt6893-retroid-rp4pro-disabled.dtsi"
+
+/* ------------------------------------------------------------ SPMI/MT6315 */
+
+/*
+ * SPMI / MT6315 (research/gpu-bringup.md part 1).  Stock fw 167 (OBS):
+ *  - PMIF AP software channel ap_swinf_no = 2 (live.dts spmi node); the
+ *    mainline mt6893-spmi data drives SWINF2 (0xc80) as well.
+ *  - usid 6 and usid 7 answer Chip ID 0x15; usid 3 fails "Failed to read
+ *    Chip ID" (dmesg.txt:3075-3091): there is no third MT6315 on the RP4.
+ *  - 6_vbuck1 = vproc1 = L+B A78 clusters, 7_vbuck3 = vproc2 = LL A55 + CCI
+ *    (live.dts dvfsp proc1/proc2-supply; vendor mt6893 cpufreq table).
+ *  - 7_vbuck1 = GPU (gpufreq _vgpu-supply; off while the GPU idles).
+ *
+ * Linux gets the controller and MT6315 usid 7 only.  usid 6 (big CPUs) is not
+ * described, so nothing binds it.  On usid 7 only vbuck1 has a node; vbuck3
+ * (LL/CCI) and vbuck4 register without init data, i.e. without
+ * REGULATOR_CHANGE_* permissions: readable in regulator_summary, never
+ * written.  The CPU and CCI nodes lose their proc/sram supplies, so
+ * mediatek-cpufreq and the CCI devfreq cannot drive these rails (CPUs stay
+ * at LK's operating point, as before).
+ */
+&cpu0 { /delete-property/ proc-supply; /delete-property/ sram-supply; };
+&cpu1 { /delete-property/ proc-supply; /delete-property/ sram-supply; };
+&cpu2 { /delete-property/ proc-supply; /delete-property/ sram-supply; };
+&cpu3 { /delete-property/ proc-supply; /delete-property/ sram-supply; };
+&cpu4 { /delete-property/ proc-supply; /delete-property/ sram-supply; };
+&cpu5 { /delete-property/ proc-supply; /delete-property/ sram-supply; };
+&cpu6 { /delete-property/ proc-supply; /delete-property/ sram-supply; };
+&cpu7 { /delete-property/ proc-supply; /delete-property/ sram-supply; };
+&cci { /delete-property/ proc-supply; /delete-property/ sram-supply; };
+
+/delete-node/ &mt6315_6;
+/delete-node/ &mt6315_3;
+/delete-node/ &mt6315_7_vbuck3;
+
+&spmi_bus {
+	status = "okay";
+};
+
+/*
+ * GPU rail.  No always-on and no fixed voltage here: binding the regulator
+ * writes nothing to the PMIC (regulator_ignore_unused is on the cmdline, so
+ * an LK-enabled rail is not switched off either).
+ */
+&mt6315_7_vbuck1 {
+	regulator-min-microvolt = <300000>;
+	regulator-max-microvolt = <1193750>;
+	/delete-property/ regulator-always-on;
+};
 
 /* display stage A: backlight on disp_pwm0, pipe untouched */
 #include "mt6893-retroid-rp4pro-backlight.dtsi"
