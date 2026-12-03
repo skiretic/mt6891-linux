@@ -4,10 +4,11 @@
  * (drivers/cpufreq/mediatek-cpufreq-mcupm.c, research/cpufreq-fan.md).
  *
  * Stock fw 167: dvfsp@0011bc00 "mediatek,mt6885-dvfsp" (CSRAM, 0x1400) and
- * mcupm@10300000 mailbox 1 (slots 0x1031fd80, doorbell/status registers at
- * 0x10300074/078/150/154) (device-snapshot/live.dts:9137, 4295).  CPU level 0
+ * mcupm@10300000 mailboxes 0 (platform, 0x1031fce0) and 1 (CPU DVFS,
+ * 0x1031fd80), doorbell/status registers at 0x10300074/078/150/154, mbox1
+ * interrupt GIC SPI 179 (device-snapshot/live.dts:9137, 4295).  CPU level 0
  * (stock dmesg: "efuse_val = 0x10", level 0) -> table FY_26G26G.
- * The driver only reads the PMICs (MT6315 over SPMI, MT6359 over PWRAP) and
+ * The driver only reads the PMICs (MT6315 over SPMI, MT6359P over PWRAP) and
  * stays read-only unless booted with mediatek_cpufreq_mcupm.mode=1.
  */
 
@@ -15,9 +16,12 @@
 	cpufreq_mcupm: cpufreq@11bc00 {
 		compatible = "mediatek,mt6893-cpufreq-mcupm";
 		reg = <0x0 0x0011bc00 0x0 0x1400>,
+		      <0x0 0x1031fce0 0x0 0xa0>,
 		      <0x0 0x1031fd80 0x0 0xa0>,
 		      <0x0 0x10300000 0x0 0x200>;
-		reg-names = "csram", "mbox", "mbox-regs";
+		reg-names = "csram", "mbox0", "mbox", "mbox-regs";
+		interrupts = <0 179 4>;
+		interrupt-names = "mbox1";
 		mediatek,spmi-pmic = <&mt6315_7>;
 		mediatek,pwrap-pmic = <&main_pmic>;
 		mediatek,cpu-level = <0>;
@@ -25,8 +29,136 @@
 };
 
 /*
- * cpufreq cooling maps (cpu7 on the cpu-big passive trips, 90 C passive trip
- * with cpu0 on the little zones) are left out of this tree: the cooling
- * devices only register with mode=1.  They stay on branch rp4pro-cpufreq
- * (45c5783eb) for the DVFS stage.
+ * cpufreq cooling.  mt6893.dtsi's passive trips on cpu-big0..3 (82/90/96 C)
+ * only throttle cpu4 (the L cluster, cpu4-6); add the B core (cpu7) to the
+ * same trips, and a passive trip at 90 C on the little zones for cpu0-3.
+ * The maps bind only when the cpufreq driver registers (mode=1).
  */
+
+&{/thermal-zones/cpu-big0-thermal/cooling-maps} {
+	map-b-alert {
+		trip = <&cpu_big0_alert>;
+		cooling-device = <&cpu7 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+	};
+
+	map-b-hot {
+		trip = <&cpu_big0_hot_passive>;
+		cooling-device = <&cpu7 5 THERMAL_NO_LIMIT>;
+	};
+
+	map-b-max {
+		trip = <&cpu_big0_max_passive>;
+		cooling-device = <&cpu7 9 THERMAL_NO_LIMIT>;
+	};
+};
+
+&{/thermal-zones/cpu-big1-thermal/cooling-maps} {
+	map-b-alert {
+		trip = <&cpu_big1_alert>;
+		cooling-device = <&cpu7 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+	};
+
+	map-b-hot {
+		trip = <&cpu_big1_hot_passive>;
+		cooling-device = <&cpu7 5 THERMAL_NO_LIMIT>;
+	};
+
+	map-b-max {
+		trip = <&cpu_big1_max_passive>;
+		cooling-device = <&cpu7 9 THERMAL_NO_LIMIT>;
+	};
+};
+
+&{/thermal-zones/cpu-big2-thermal/cooling-maps} {
+	map-b-alert {
+		trip = <&cpu_big2_alert>;
+		cooling-device = <&cpu7 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+	};
+
+	map-b-hot {
+		trip = <&cpu_big2_hot_passive>;
+		cooling-device = <&cpu7 5 THERMAL_NO_LIMIT>;
+	};
+
+	map-b-max {
+		trip = <&cpu_big2_max_passive>;
+		cooling-device = <&cpu7 9 THERMAL_NO_LIMIT>;
+	};
+};
+
+&{/thermal-zones/cpu-big3-thermal/cooling-maps} {
+	map-b-alert {
+		trip = <&cpu_big3_alert>;
+		cooling-device = <&cpu7 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+	};
+
+	map-b-hot {
+		trip = <&cpu_big3_hot_passive>;
+		cooling-device = <&cpu7 5 THERMAL_NO_LIMIT>;
+	};
+
+	map-b-max {
+		trip = <&cpu_big3_max_passive>;
+		cooling-device = <&cpu7 9 THERMAL_NO_LIMIT>;
+	};
+};
+
+&{/thermal-zones/cpu-little0-thermal/trips} {
+	cpu_little0_passive: trip-passive {
+		temperature = <90000>;
+		hysteresis = <5000>;
+		type = "passive";
+	};
+};
+
+&{/thermal-zones/cpu-little0-thermal/cooling-maps} {
+	map-ll-passive {
+		trip = <&cpu_little0_passive>;
+		cooling-device = <&cpu0 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+	};
+};
+
+&{/thermal-zones/cpu-little1-thermal/trips} {
+	cpu_little1_passive: trip-passive {
+		temperature = <90000>;
+		hysteresis = <5000>;
+		type = "passive";
+	};
+};
+
+&{/thermal-zones/cpu-little1-thermal/cooling-maps} {
+	map-ll-passive {
+		trip = <&cpu_little1_passive>;
+		cooling-device = <&cpu0 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+	};
+};
+
+&{/thermal-zones/cpu-little2-thermal/trips} {
+	cpu_little2_passive: trip-passive {
+		temperature = <90000>;
+		hysteresis = <5000>;
+		type = "passive";
+	};
+};
+
+&{/thermal-zones/cpu-little2-thermal/cooling-maps} {
+	map-ll-passive {
+		trip = <&cpu_little2_passive>;
+		cooling-device = <&cpu0 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+	};
+};
+
+&{/thermal-zones/cpu-little3-thermal/trips} {
+	cpu_little3_passive: trip-passive {
+		temperature = <90000>;
+		hysteresis = <5000>;
+		type = "passive";
+	};
+};
+
+&{/thermal-zones/cpu-little3-thermal/cooling-maps} {
+	map-ll-passive {
+		trip = <&cpu_little3_passive>;
+		cooling-device = <&cpu0 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+	};
+};
