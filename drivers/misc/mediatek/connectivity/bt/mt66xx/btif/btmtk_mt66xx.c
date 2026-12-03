@@ -1584,7 +1584,6 @@ int32_t btmtk_set_power_on(struct hci_dev *hdev, u_int8_t for_precal)
 	int ret;
 	bool skip_up_sem = FALSE;
 	int sch_ret = -1;
-	struct sched_param sch_param;
 	struct btmtk_dev *bdev = hci_get_drvdata(hdev);
 	struct btmtk_btif_dev *cif_dev = (struct btmtk_btif_dev *)g_sbdev->cif_dev;
 	bool is_wmt_power_on_error = false;
@@ -1689,8 +1688,10 @@ int32_t btmtk_set_power_on(struct hci_dev *hdev, u_int8_t for_precal)
 	}
 
 	if(g_bt_dbg_st.rt_thd_enable) {
-		sch_param.sched_priority = MAX_RT_PRIO - 20;
-		sch_ret = sched_setscheduler(cif_dev->tx_thread, SCHED_FIFO, &sch_param);
+		/* sched_setscheduler() is not exported to modules: use the
+		 * exported helper (SCHED_FIFO, MAX_RT_PRIO / 2). */
+		sched_set_fifo(cif_dev->tx_thread);
+		sch_ret = 0;
 		BTMTK_INFO("sch_ret = %d", sch_ret);
 		if (sch_ret != 0)
 			BTMTK_INFO("set RT thread failed");

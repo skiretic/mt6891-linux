@@ -315,7 +315,12 @@ int bt_dbg_set_rt_thread_runtime(int par1, int par2, int par3)
 	}
 	policy = par2;
 	params.sched_priority = par3;
-	ret = sched_setscheduler(cif_dev->tx_thread, policy, &params);
+	/* sched_setscheduler() is not exported to modules: FIFO/RR -> the
+	 * exported sched_set_fifo() (fixed priority), anything else -> normal. */
+	if (policy == SCHED_FIFO || policy == SCHED_RR)
+		sched_set_fifo(cif_dev->tx_thread);
+	else
+		sched_set_normal(cif_dev->tx_thread, 0);
 	BTMTK_INFO("%s: ret[%d], policy[%d], sched_priority[%d]", __func__, ret, policy, params.sched_priority);
 
 	return 0;
