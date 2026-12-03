@@ -294,6 +294,20 @@ static int psci_dt_cpu_init_idle(struct device *dev, struct cpuidle_driver *drv,
 			break;
 
 		ret = psci_dt_parse_state_node(state_node, &psci_states[i]);
+
+		/*
+		 * rp4pro (local): a flat (platform-coordinated) state marked
+		 * "linux,s2idle-state" may be entered from suspend-to-idle with
+		 * the tick frozen.  Without ->enter_s2idle, s2idle falls back to
+		 * the normal path, keeps timekeeping running and needs the tick
+		 * broadcast for local-timer-stop states; with the hrtimer
+		 * broadcast the owner CPU then never leaves WFI and the
+		 * cluster/system levels are never reached.  The callback is the
+		 * normal flat enter: it does not enable interrupts and handles
+		 * RCU itself (CPUIDLE_FLAG_RCU_IDLE), as the OSI variant does.
+		 */
+		if (!ret && of_property_read_bool(state_node, "linux,s2idle-state"))
+			drv->states[i].enter_s2idle = psci_enter_idle_state;
 		of_node_put(state_node);
 
 		if (ret)
