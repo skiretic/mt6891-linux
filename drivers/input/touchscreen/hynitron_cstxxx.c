@@ -65,6 +65,8 @@ struct hynitron_ts_data {
 #define CST3XX_TOUCH_DATA_STOP_CMD		0xab00d0
 #define CST3XX_TOUCH_COUNT_MASK			GENMASK(6, 0)
 
+/* Reset + firmware info attempts before the bootloader handshake. */
+#define HYN_FW_INFO_TRIES			3
 
 /*
  * Hard coded reset delay value of 20ms not IC dependent in
@@ -197,8 +199,8 @@ static int cst3xx_firmware_info(struct i2c_client *client)
 
 	tmp = get_unaligned_le32(buf);
 	if ((tmp & 0xffff0000) != ts_data->chip->ic_chkcode) {
-		dev_err(&client->dev, "%s ic mismatch, chkcode is %u\n",
-			__func__, tmp);
+		dev_err(&client->dev, "%s ic mismatch, chkcode is 0x%08x (bytes %4ph)\n",
+			__func__, tmp, buf);
 		return -ENODEV;
 	}
 
@@ -458,7 +460,7 @@ static int cst3xx_input_dev_int(struct i2c_client *client)
 static int hyn_probe(struct i2c_client *client)
 {
 	struct hynitron_ts_data *ts_data;
-	int err;
+	int err, try;
 
 	ts_data = devm_kzalloc(&client->dev, sizeof(*ts_data), GFP_KERNEL);
 	if (!ts_data)
@@ -485,27 +487,39 @@ static int hyn_probe(struct i2c_client *client)
 		return err;
 	}
 
-	hyn_reset_proc(client, 60);
-
 	/*
 	 * Like the vendor driver, talk to the running firmware first and
 	 * only probe the bootloader when that fails (the vendor driver
 	 * does that to decide on a firmware update, which this driver does
 	 * not do).  Some parts with valid firmware do not answer the
-	 * bootloader handshake the way the cst340 does.
+	 * bootloader handshake the way the cst340 does.  The info read is
+	 * tried after a fresh reset a few times first, so a single bad
+	 * transfer does not send the chip into the bootloader handshake.
 	 */
-	err = ts_data->chip->firmware_info(client);
+	for (try = 0; try < HYN_FW_INFO_TRIES; try++) {
+		hyn_reset_proc(client, 60);
+		err = ts_data->chip->firmware_info(client);
+		if (!err)
+			break;
+		dev_warn(&client->dev, "firmware info failed (%d), try %d/%d\n",
+			 err, try + 1, HYN_FW_INFO_TRIES);
+	}
+
 	if (err < 0) {
-		dev_warn(&client->dev,
-			 "firmware info failed (%d), checking bootloader\n", err);
+		dev_warn(&client->dev, "checking bootloader\n");
 
 		err = ts_data->chip->bootloader_enter(client);
-		if (err < 0)
+		if (!err)
+			err = ts_data->chip->firmware_info(client);
+		if (err < 0) {
+			/*
+			 * The handshake may have left the chip in program
+			 * mode: reset it so it runs its firmware again and
+			 * the bus can be inspected in that state.
+			 */
+			hyn_reset_proc(client, 60);
 			return err;
-
-		err = ts_data->chip->firmware_info(client);
-		if (err < 0)
-			return err;
+		}
 	}
 
 	err = ts_data->chip->init_input(client);
