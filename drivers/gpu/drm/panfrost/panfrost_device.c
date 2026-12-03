@@ -799,12 +799,17 @@ bool panfrost_exception_needs_reset(const struct panfrost_device *pfdev,
  * kbase either keeps the L2 on while the GPU is powered (WA1, the stock
  * build) or slows the GPU clock around L2 transitions (WA3).  panfrost
  * powers the L2 down on every runtime suspend and up on every resume and
- * reset, so do WA3: park the core clock on the 26 MHz parent around them.
- * panfrost.l2_slow_pwr=0 (0644) turns it off for comparison.
+ * reset, so WA3 parks the core clock on the 26 MHz parent around them.
+ *
+ * Off by default (rp4pro image 17): with it on, the system froze solid at
+ * probe right after "shader_present=0x660067 l2_present=0x1" on every boot
+ * (images 15g/16, watchdog reset), while panfrost l2_slow_pwr=0 probes and
+ * runs.  panfrost.l2_slow_pwr=1 (0644) still enables it for experiments;
+ * expect the same freeze at the next L2 power transition.
  */
-static bool panfrost_l2_slow_pwr = true;
+static bool panfrost_l2_slow_pwr;
 module_param_named(l2_slow_pwr, panfrost_l2_slow_pwr, bool, 0644);
-MODULE_PARM_DESC(l2_slow_pwr, "MT6893: park the GPU clock on 26 MHz around L2 power transitions (GPU2017-1336 workaround)");
+MODULE_PARM_DESC(l2_slow_pwr, "MT6893: park the GPU clock on 26 MHz around L2 power transitions (GPU2017-1336 WA3; default off, froze the SoC at probe)");
 
 static bool chopin_l2_slow_begin(struct panfrost_device *pfdev)
 {
