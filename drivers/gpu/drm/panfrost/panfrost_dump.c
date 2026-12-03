@@ -204,7 +204,9 @@ void panfrost_core_dump(struct panfrost_job *job)
 		mapping = job->mappings[i];
 
 		if (!bo->base.sgt) {
-			dev_err(pfdev->base.dev, "Panfrost Dump: BO has no sgt, cannot dump\n");
+			/* Growable (tiler heap) BOs keep their pages in bo->sgts, not base.sgt */
+			dev_info(pfdev->base.dev, "Panfrost Dump: BO %d (%s, %zu bytes) has no sgt, not dumped\n",
+				 i, bo->is_heap ? "heap" : "unpopulated", bo->base.base.size);
 			iter.hdr->bomap.valid = 0;
 			goto dump_header;
 		}

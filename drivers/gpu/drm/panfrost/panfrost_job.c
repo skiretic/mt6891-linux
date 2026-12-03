@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0
 /* Copyright 2019 Linaro, Ltd, Rob Herring <robh@kernel.org> */
 /* Copyright 2019 Collabora ltd. */
+#include <linux/clk.h>
 #include <linux/delay.h>
 #include <linux/interrupt.h>
 #include <linux/io.h>
@@ -806,6 +807,30 @@ static enum drm_gpu_sched_stat panfrost_job_timedout(struct drm_sched_job
 		job_read(pfdev, JS_COMMAND(js)),
 		job_read(pfdev, JS_COMMAND_NEXT(js)),
 		job->jc, sched_job);
+
+	/*
+	 * Second line for the hang analysis: JOB_INT_JS_STATE above is only
+	 * sampled at JOB_INT_CLEAR, so also print the power/MMU state as it
+	 * is now (cores powered? AS faulted or still translating? clock).
+	 */
+	{
+		int as = job->mmu ? job->mmu->as : -1;
+
+		dev_err(pfdev->base.dev,
+			"timeout state: gpu_status=0x%x gpu_rawstat=0x%x shader_ready=0x%x tiler_ready=0x%x l2_ready=0x%x shader_pwrtrans=0x%x mmu_rawstat=0x%x as=%d as_status=0x%x as_faultstatus=0x%x clk=%lu rpm_usage=%d",
+			gpu_read(pfdev, GPU_STATUS),
+			gpu_read(pfdev, GPU_INT_RAWSTAT),
+			gpu_read(pfdev, SHADER_READY_LO),
+			gpu_read(pfdev, TILER_READY_LO),
+			gpu_read(pfdev, L2_READY_LO),
+			gpu_read(pfdev, SHADER_PWRTRANS_LO),
+			gpu_read(pfdev, MMU_INT_RAWSTAT),
+			as,
+			as >= 0 ? gpu_read(pfdev, AS_STATUS(as)) : 0,
+			as >= 0 ? gpu_read(pfdev, AS_FAULTSTATUS(as)) : 0,
+			pfdev->clock ? clk_get_rate(pfdev->clock) : 0,
+			atomic_read(&pfdev->base.dev->power.usage_count));
+	}
 
 	panfrost_core_dump(job);
 
