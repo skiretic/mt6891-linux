@@ -337,6 +337,8 @@ static struct platform_driver rp4pro_driver = {
 	.driver = {
 		.name = DRIVER_NAME,
 		.of_match_table = rp4pro_dt_match,
+		/* suspend/resume open PCMs and DAPM with the system, as mt8192-mt6359 */
+		.pm = &snd_soc_pm_ops,
 	},
 };
 module_platform_driver(rp4pro_driver);
