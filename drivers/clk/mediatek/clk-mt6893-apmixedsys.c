@@ -5,6 +5,7 @@
  */
 
 #include <linux/clk-provider.h>
+#include <linux/moduleparam.h>
 #include <linux/platform_device.h>
 #include <dt-bindings/clock/mediatek,mt6893-clk.h>
 
@@ -43,7 +44,7 @@
 		.pll_en_bit = 0,					\
 	}
 
-static const struct mtk_pll_data plls[] = {
+static struct mtk_pll_data plls[] = {
 	/*
 	 * armpll_ll/armpll_bl(x)/ccipll are main clock source of AP MCU,
 	 * should not be closed in Linux world.
@@ -83,6 +84,52 @@ static const struct mtk_pll_data plls[] = {
 	PLL(CLK_APMIXED_APUPLL, "apupll", 0x3a0, 0x3ac, 0,
 	    0, BIT(0), 22, 0x3a4, 0, 0, 0, 0x3a4),
 };
+
+/*
+ * rp4pro (research/gpu-bringup.md s12): mfgpll post-divider rule.
+ *
+ * Without a div_table, mtk_pll_calc_values() takes the smallest post
+ * divider that puts the VCO at or above fmin (1500 MHz): /8 for 350 MHz,
+ * /4 for 390-715 MHz and /2 for 755-836 MHz, i.e. VCO 1510-1672 MHz at the
+ * top OPPs.  The vendor gpufreq table (mt6893 g_opp_table_segment_*) uses
+ * /4 for 375-950 MHz and /8 below (POSDIV_4_MIN_FREQ 375 MHz,
+ * POSDIV_4_MAX_FREQ 950 MHz), i.e. VCO 3020-3344 MHz at 755-836 MHz.
+ * mfgpll_vendor_postdiv=1 selects the vendor rule (0644; the next mfgpll
+ * retune uses it).  Default 0 = unchanged.
+ */
+static const struct mtk_pll_div_table mt6893_mfgpll_vendor_div[] = {
+	{ .div = 0, .freq = 950 * MHZ },	/* clamp; /1 never chosen */
+	{ .div = 1, .freq = 950 * MHZ },	/* /2 never chosen */
+	{ .div = 2, .freq = 950 * MHZ },	/* /4: 375 < f <= 950 MHz */
+	{ .div = 3, .freq = 375 * MHZ },	/* /8: f <= 375 MHz */
+	{ }
+};
+
+static bool mt6893_mfgpll_vendor_postdiv;
+
+static int mt6893_mfgpll_postdiv_set(const char *val,
+				     const struct kernel_param *kp)
+{
+	int ret = param_set_bool(val, kp);
+	int i;
+
+	if (ret)
+		return ret;
+	for (i = 0; i < ARRAY_SIZE(plls); i++)
+		if (plls[i].id == CLK_APMIXED_MFGPLL)
+			WRITE_ONCE(plls[i].div_table,
+				   mt6893_mfgpll_vendor_postdiv ?
+				   mt6893_mfgpll_vendor_div : NULL);
+	return 0;
+}
+
+static const struct kernel_param_ops mt6893_mfgpll_postdiv_ops = {
+	.set = mt6893_mfgpll_postdiv_set,
+	.get = param_get_bool,
+};
+module_param_cb(mfgpll_vendor_postdiv, &mt6893_mfgpll_postdiv_ops,
+		&mt6893_mfgpll_vendor_postdiv, 0644);
+MODULE_PARM_DESC(mfgpll_vendor_postdiv, "mfgpll post divider as the vendor gpufreq: /4 for 375-950 MHz, /8 below (default 0: smallest divider with VCO >= 1500 MHz)");
 
 static const struct of_device_id of_match_clk_mt6893_apmixed[] = {
 	{ .compatible = "mediatek,mt6893-apmixedsys", },
