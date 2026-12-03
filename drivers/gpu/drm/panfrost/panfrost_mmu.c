@@ -95,6 +95,29 @@ static bool panfrost_fault_stop_first = true;
 module_param_named(fault_stop_first, panfrost_fault_stop_first, bool, 0644);
 MODULE_PARM_DESC(fault_stop_first, "On an unhandled GPU fault, hard-stop the AS's running job before disabling the AS (kbase order); 0 = upstream order");
 
+/*
+ * rp4pro kbase-parity switches for the MMU maintenance (A/B, default off):
+ *
+ * mmu_kbase_flush: kbase tears mappings down with FLUSH_MEM (waits for the
+ *   GPU's outstanding memory accesses) and frees page-table pages only after
+ *   that flush; panfrost unmapped with FLUSH_PT, and io-pgtable freed a
+ *   cleared table page inside unmap_pages() before any GPU flush (the
+ *   tlb_flush_walk hook was a no-op).  With the switch: unmap flushes with
+ *   FLUSH_MEM, and tlb_flush_walk flushes the range (FLUSH_MEM) before
+ *   io-pgtable frees the table.  Read at each unmap.
+ *
+ * memattr_impl: AArch64 contexts created afterwards use the kbase default
+ *   attribute for cached GPU memory, 0x88 (write-back, implementation-defined
+ *   allocation, Mali inner shareable) instead of 0x8f (explicit read+write
+ *   allocate) in the MAIR "cache" slot.
+ */
+static bool panfrost_mmu_kbase_flush;
+module_param_named(mmu_kbase_flush, panfrost_mmu_kbase_flush, bool, 0644);
+MODULE_PARM_DESC(mmu_kbase_flush, "Unmap with FLUSH_MEM and flush before freeing page-table pages (kbase order); 0 = upstream");
+static bool panfrost_memattr_impl;
+module_param_named(memattr_impl, panfrost_memattr_impl, bool, 0644);
+MODULE_PARM_DESC(memattr_impl, "AArch64 contexts opened afterwards: cached memory attribute 0x88 (kbase default) instead of 0x8f");
+
 #define mmu_write(dev, reg, data) writel(data, dev->iomem + reg)
 #define mmu_read(dev, reg) readl(dev->iomem + reg)
 
@@ -314,6 +337,10 @@ static int mmu_cfg_init_aarch64_4k(struct panfrost_mmu *mmu)
 
 	mmu->cfg.memattr = mair_to_memattr(pgtbl_cfg->arm_lpae_s1_cfg.mair,
 					   pgtbl_cfg->coherent_walk);
+	/* MAIR slot 1 = ARM_LPAE_MAIR_ATTR_IDX_CACHE (IOMMU_CACHE mappings) */
+	if (READ_ONCE(panfrost_memattr_impl) && !pgtbl_cfg->coherent_walk)
+		mmu->cfg.memattr = (mmu->cfg.memattr & ~GENMASK_ULL(15, 8)) |
+				   (0x88ULL << 8);
 
 	mmu->cfg.transcfg = AS_TRANSCFG_ADRMODE_AARCH64_4K |
 			    AS_TRANSCFG_INA_BITS(55 - pgtbl_cfg->ias);
@@ -466,9 +493,9 @@ static size_t get_pgsize(u64 addr, size_t size, size_t *count)
 	return SZ_2M;
 }
 
-static void panfrost_mmu_flush_range(struct panfrost_device *pfdev,
-				     struct panfrost_mmu *mmu,
-				     u64 iova, u64 size)
+static void panfrost_mmu_flush_range_op(struct panfrost_device *pfdev,
+					struct panfrost_mmu *mmu,
+					u64 iova, u64 size, u32 op)
 {
 	if (mmu->as < 0)
 		return;
@@ -477,9 +504,16 @@ static void panfrost_mmu_flush_range(struct panfrost_device *pfdev,
 
 	/* Flush the PTs only if we're already awake */
 	if (pm_runtime_active(pfdev->base.dev))
-		mmu_hw_do_operation(pfdev, mmu, iova, size, AS_COMMAND_FLUSH_PT);
+		mmu_hw_do_operation(pfdev, mmu, iova, size, op);
 
 	pm_runtime_put_autosuspend(pfdev->base.dev);
+}
+
+static void panfrost_mmu_flush_range(struct panfrost_device *pfdev,
+				     struct panfrost_mmu *mmu,
+				     u64 iova, u64 size)
+{
+	panfrost_mmu_flush_range_op(pfdev, mmu, iova, size, AS_COMMAND_FLUSH_PT);
 }
 
 static void mmu_unmap_range(struct panfrost_mmu *mmu, u64 iova, size_t len)
@@ -610,8 +644,10 @@ void panfrost_mmu_unmap(struct panfrost_gem_mapping *mapping)
 		unmapped_len += pgsize * pgcount;
 	}
 
-	panfrost_mmu_flush_range(pfdev, mapping->mmu,
-				 mapping->mmnode.start << PAGE_SHIFT, len);
+	panfrost_mmu_flush_range_op(pfdev, mapping->mmu,
+				    mapping->mmnode.start << PAGE_SHIFT, len,
+				    READ_ONCE(panfrost_mmu_kbase_flush) ?
+				    AS_COMMAND_FLUSH_MEM : AS_COMMAND_FLUSH_PT);
 	mapping->active = false;
 	panfrost_map_hist_add(mapping->mmu, mapping->mmnode.start << PAGE_SHIFT,
 			      len, true, bo);
@@ -629,7 +665,14 @@ static void mmu_tlb_sync_context(void *cookie)
 static void mmu_tlb_flush_walk(unsigned long iova, size_t size, size_t granule,
 			       void *cookie)
 {
+	struct panfrost_mmu *mmu = cookie;
+
 	mmu_tlb_sync_context(cookie);
+
+	/* io-pgtable is about to free the table page that covered this range */
+	if (READ_ONCE(panfrost_mmu_kbase_flush))
+		panfrost_mmu_flush_range_op(mmu->pfdev, mmu, iova, size,
+					    AS_COMMAND_FLUSH_MEM);
 }
 
 static const struct iommu_flush_ops mmu_tlb_ops = {
