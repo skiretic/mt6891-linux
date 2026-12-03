@@ -26,6 +26,17 @@ config SCSI_UFS_BSG
 	  Select this if you need a bsg device node for your UFS controller.
 	  If unsure, say N.
 
+config SCSI_UFS_RP4PRO_RO_LOCK
+	bool "Retroid Pocket 4 Pro: lock the UFS write guard on"
+	help
+	  Device bring-up fence (not for upstream).  Forces
+	  ufshcd_core.wp_guard=1, conservative_pm=1 and wp_lun=-1 at module
+	  load, whatever the command line or modprobe options say, so no
+	  data write window exists and no SCSI or query write reaches the
+	  device.  Every LU then reports Write Protect in MODE SENSE, so sd
+	  marks each disk read-only (set_disk_ro).
+	  If unsure, say N.
+
 config SCSI_UFS_CRYPTO
 	bool "UFS Crypto Engine Support"
 	depends on BLK_INLINE_ENCRYPTION
