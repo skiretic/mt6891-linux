@@ -1,0 +1,127 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/*
+ * Retroid Pocket 4 Pro: hot/critical trips on the eight CPU LVTS zones.
+ *
+ * Stock fw 167 (research/perf-modes.md section 6): the only kernel-external
+ * thermal action is pservice dropping the CPU frequency pin when
+ * thermal_zone4 (mtktscpu) reaches 110 C.  Here:
+ *  - "hot" at 95 C: notification only (no ops->hot on LVTS), visible in
+ *    sysfs and the thermal netlink stream for a userspace policy;
+ *  - "critical" at 110 C: thermal core does an orderly poweroff (with the
+ *    emergency hw_protection fallback), the stock 110 C limit.
+ * The passive trips mt6893.dtsi already carries on cpu-big0..3 (82/90/96 C,
+ * cpufreq cooling on cpu4) are kept; they act once a cpufreq driver exists.
+ * Fan (active) trips live in the fan dtsi.
+ */
+
+&{/thermal-zones/cpu-big0-thermal/trips} {
+	cpu_big0_hot: trip-hot {
+		temperature = <95000>;
+		hysteresis = <5000>;
+		type = "hot";
+	};
+
+	cpu_big0_crit: trip-critical {
+		temperature = <110000>;
+		hysteresis = <0>;
+		type = "critical";
+	};
+};
+
+&{/thermal-zones/cpu-big1-thermal/trips} {
+	cpu_big1_hot: trip-hot {
+		temperature = <95000>;
+		hysteresis = <5000>;
+		type = "hot";
+	};
+
+	cpu_big1_crit: trip-critical {
+		temperature = <110000>;
+		hysteresis = <0>;
+		type = "critical";
+	};
+};
+
+&{/thermal-zones/cpu-big2-thermal/trips} {
+	cpu_big2_hot: trip-hot {
+		temperature = <95000>;
+		hysteresis = <5000>;
+		type = "hot";
+	};
+
+	cpu_big2_crit: trip-critical {
+		temperature = <110000>;
+		hysteresis = <0>;
+		type = "critical";
+	};
+};
+
+&{/thermal-zones/cpu-big3-thermal/trips} {
+	cpu_big3_hot: trip-hot {
+		temperature = <95000>;
+		hysteresis = <5000>;
+		type = "hot";
+	};
+
+	cpu_big3_crit: trip-critical {
+		temperature = <110000>;
+		hysteresis = <0>;
+		type = "critical";
+	};
+};
+
+&{/thermal-zones/cpu-little0-thermal/trips} {
+	cpu_little0_hot: trip-hot {
+		temperature = <95000>;
+		hysteresis = <5000>;
+		type = "hot";
+	};
+
+	cpu_little0_crit: trip-critical {
+		temperature = <110000>;
+		hysteresis = <0>;
+		type = "critical";
+	};
+};
+
+&{/thermal-zones/cpu-little1-thermal/trips} {
+	cpu_little1_hot: trip-hot {
+		temperature = <95000>;
+		hysteresis = <5000>;
+		type = "hot";
+	};
+
+	cpu_little1_crit: trip-critical {
+		temperature = <110000>;
+		hysteresis = <0>;
+		type = "critical";
+	};
+};
+
+&{/thermal-zones/cpu-little2-thermal/trips} {
+	cpu_little2_hot: trip-hot {
+		temperature = <95000>;
+		hysteresis = <5000>;
+		type = "hot";
+	};
+
+	cpu_little2_crit: trip-critical {
+		temperature = <110000>;
+		hysteresis = <0>;
+		type = "critical";
+	};
+};
+
+&{/thermal-zones/cpu-little3-thermal/trips} {
+	cpu_little3_hot: trip-hot {
+		temperature = <95000>;
+		hysteresis = <5000>;
+		type = "hot";
+	};
+
+	cpu_little3_crit: trip-critical {
+		temperature = <110000>;
+		hysteresis = <0>;
+		type = "critical";
+	};
+};
