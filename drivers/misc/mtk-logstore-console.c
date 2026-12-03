@@ -528,12 +528,40 @@ static void __iomem *fb_window(void)
 #define FB_MIRROR_PERIOD_MS	2000
 
 static struct delayed_work fb_mirror_work;
+#ifdef CONFIG_MT6893_EMBEDDED_DTB_RP4PRO
+/*
+ * RP4 Pro, run 2: fbcon on 0x7e3b0000 is the live picture, so the mirror into
+ * the fastboot buffer is pointless and starts off (debugfs fb_mirror can still
+ * turn it on).  LK's "Orange State" warning stays visible over the console: it
+ * lives in the top OVL layer, module 0 layer 1 at 0x7e7a0000 (pitch 3000,
+ * eBGRA8888, aen=1; expdb LK log).  Clear that buffer once to all-zero, i.e.
+ * fully transparent, so only fbcon's layer shows.
+ */
+#define FB_OVERLAY_BASE		0x7e7a0000U
+#define FB_OVERLAY_BYTES	(3000U * 1334U)
+static bool fb_mirror_on;
+#else
 static bool fb_mirror_on = true;
+#endif
 
 static void fb_mirror_fn(struct work_struct *work)
 {
 	void __iomem *win = fb_window();
 
+#ifdef FB_OVERLAY_BASE
+	static bool overlay_cleared;
+
+	if (win && !overlay_cleared &&
+	    (u64)FB_OVERLAY_BASE + FB_OVERLAY_BYTES <=
+			(u64)FB_REGION_BASE + FB_REGION_SIZE) {
+		memset_io(win + (FB_OVERLAY_BASE - FB_REGION_BASE), 0,
+			  FB_OVERLAY_BYTES);
+		wmb();
+		overlay_cleared = true;
+		pr_info("[mtk-fb] cleared LK overlay buffer 0x%x (%u bytes)\n",
+			FB_OVERLAY_BASE, FB_OVERLAY_BYTES);
+	}
+#endif
 	if (FB_HAVE_CAND1 && fb_mirror_on && win &&
 	    (u64)FB_CAND1 + FB_MIRROR_BYTES <=
 			(u64)FB_REGION_BASE + FB_REGION_SIZE)
