@@ -70,6 +70,7 @@ void panfrost_jm_reset_interrupts(struct panfrost_device *pfdev);
 void panfrost_jm_enable_interrupts(struct panfrost_device *pfdev);
 void panfrost_jm_suspend_irq(struct panfrost_device *pfdev);
 int panfrost_jm_is_idle(struct panfrost_device *pfdev);
+u32 panfrost_job_hard_stop_as(struct panfrost_device *pfdev, int as);
 int panfrost_job_get_slot(struct panfrost_job *job);
 int panfrost_job_push(struct panfrost_job *job);
 void panfrost_job_put(struct panfrost_job *job);
