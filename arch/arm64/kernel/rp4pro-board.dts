@@ -1,0 +1,4 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/* Retroid Pocket 4 Pro board tree, embedded by chopin-dtb.S when
+ * CONFIG_MT6893_EMBEDDED_DTB_RP4PRO=y. */
+#include "../boot/dts/mediatek/mt6893-retroid-rp4pro.dts"

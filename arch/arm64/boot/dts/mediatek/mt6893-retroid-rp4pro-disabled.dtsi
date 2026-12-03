@@ -1,0 +1,93 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/*
+ * Retroid Pocket 4 Pro first boot: nodes kept unbound.
+ *
+ * Generated from tools/fdt_bindable.py (out-rp4pro): the enabled nodes whose
+ * compatible matches a built-in driver of rp4pro_defconfig.  Of those, the
+ * ones below are switched off; the display/MM block has no built-in driver
+ * (DRM_MEDIATEK*, MTK_IOMMU, MTK_SMI off) and is listed anyway so that a
+ * later config change cannot grab LK's live pipeline by accident.
+ */
+
+/* display engine, DSI, SMI/M4U, GCE, backlight PWM, GPU: as LK left them */
+&disp_ovl0 { status = "disabled"; };
+&disp_ovl0_2l { status = "disabled"; };
+&disp_ovl2_2l { status = "disabled"; };
+&disp_rdma0 { status = "disabled"; };
+&disp_rdma4 { status = "disabled"; };
+&disp_wdma0 { status = "disabled"; };
+&disp_color0 { status = "disabled"; };
+&disp_ccorr0 { status = "disabled"; };
+&disp_aal0 { status = "disabled"; };
+&disp_gamma0 { status = "disabled"; };
+&disp_dither0 { status = "disabled"; };
+&disp_rsz0 { status = "disabled"; };
+&disp_postmask0 { status = "disabled"; };
+&dsi0 { status = "disabled"; };
+&disp_merge0 { status = "disabled"; };
+&disp_ovl1 { status = "disabled"; };
+&disp_ovl1_2l { status = "disabled"; };
+&disp_ovl3_2l { status = "disabled"; };
+&disp_rdma1 { status = "disabled"; };
+&disp_rdma5 { status = "disabled"; };
+&disp_wdma1 { status = "disabled"; };
+&disp_color1 { status = "disabled"; };
+&disp_ccorr1 { status = "disabled"; };
+&disp_aal1 { status = "disabled"; };
+&disp_gamma1 { status = "disabled"; };
+&disp_dither1 { status = "disabled"; };
+&disp_rsz1 { status = "disabled"; };
+&disp_postmask1 { status = "disabled"; };
+&dsi1 { status = "disabled"; };
+&disp_merge1 { status = "disabled"; };
+&disp_mutex0 { status = "disabled"; };
+&disp_pwm { status = "disabled"; };
+&mipi_tx_config0 { status = "disabled"; };
+&mipi_tx_config1 { status = "disabled"; };
+&smi_larb0 { status = "disabled"; };
+&smi_larb1 { status = "disabled"; };
+&smi_common { status = "disabled"; };
+&iommu0 { status = "disabled"; };
+&dp_intf { status = "disabled"; };
+&dp_tx { status = "disabled"; };
+&disp_dsc_wrap { status = "disabled"; };
+&gce_mbox { status = "disabled"; };
+&gce_mbox_m { status = "disabled"; };
+&mali { status = "disabled"; };
+&{/smi_larb0@14003000} { status = "disabled"; };
+&{/smi_larb1@14004000} { status = "disabled"; };
+&{/disp_smi_common@14002000} { status = "disabled"; };
+
+/* SVS and CCI DVFS act on the (disabled) MT6315 rails */
+&svs { status = "disabled"; };
+&cci { status = "disabled"; };
+
+/* buses with no RP4 devices described yet (chopin children dropped) */
+&spi0 { status = "disabled"; };
+&spi1 { status = "disabled"; };
+&spi2 { status = "disabled"; };
+&spi3 { status = "disabled"; };
+&spi4 { status = "disabled"; };
+&spi5 { status = "disabled"; };
+&spi6 { status = "disabled"; };
+&spi7 { status = "disabled"; };
+&i2c0 { status = "disabled"; };
+&i2c1 { status = "disabled"; };
+&i2c2 { status = "disabled"; };
+&i2c3 { status = "disabled"; };
+&i2c4 { status = "disabled"; };
+&i2c5 { status = "disabled"; };
+&i2c6 { status = "disabled"; };
+&i2c7 { status = "disabled"; };
+&i2c8 { status = "disabled"; };
+&i2c9 { status = "disabled"; };
+&i2c10 { status = "disabled"; };
+&i2c11 { status = "disabled"; };
+&i2c12 { status = "disabled"; };
+&i2c13 { status = "disabled"; };
+
+/* UFS PHY (UFS off); SCPSYS power domains: no consumer needs them, and
+ * leaving the controller unbound means no SPM power register is written,
+ * so the display domain stays exactly as LK set it */
+&{/ufs_mphy@11fa0000} { status = "disabled"; };
+&{/syscon@10006000/power-controller} { status = "disabled"; };

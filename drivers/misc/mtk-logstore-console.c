@@ -154,10 +154,27 @@
 /* from stage 4; the driver's own steps are the *yellow* notes, spaced two   */
 /* bands apart so each one can be counted on the panel.                      */
 /* ------------------------------------------------------------------------ */
+#ifdef CONFIG_MT6893_EMBEDDED_DTB_RP4PRO
+/*
+ * Retroid Pocket 4 Pro: two LK buffers inside mblock-18-framebuffer
+ * (0x7e3b0000 + 0xc4e000, marked no-map by the RP4 board tree), both
+ * 750x1334 BGRA with a 3072-byte pitch (expdb LK log, OVL module 1 layer 0):
+ *   CAND0 0x7eb90000 - live in fastboot mode; /chosen simple-framebuffer
+ *   CAND1 0x7e3b0000 - live after a normal boot (boot logo)
+ * The mirror copies CAND0 into CAND1, so fbcon is visible either way.
+ */
+#define FB_CAND0		0x7eb90000U
+#define FB_CAND1		0x7e3b0000U
+#define FB_STRIDE		3072U
+#define FB_WIDTH		750U
+#define FB_HEIGHT		1334U
+#else
 #define FB_CAND0		0x78e0c000U
 #define FB_CAND1		0x77a20000U
 #define FB_STRIDE		4352U
 #define FB_WIDTH		1080U
+#endif
+#define FB_HAVE_CAND1		(FB_CAND1 != FB_CAND0)
 #define FB_BAND_LINES		16U
 #define FB_BAND_SPAN		(FB_BAND_LINES * FB_STRIDE)	/* 0x11000 */
 /*
@@ -434,8 +451,13 @@ static void __init fb_band_early(phys_addr_t base, unsigned int band, u32 colour
  * one mapping and the range check below is the only thing keeping a wrong
  * candidate address from reaching outside it.
  */
+#ifdef CONFIG_MT6893_EMBEDDED_DTB_RP4PRO
+#define FB_REGION_BASE		0x7e3b0000U	/* mblock-18-framebuffer */
+#define FB_REGION_SIZE		0xc4e000U
+#else
 #define FB_REGION_BASE		FB_CAND1	/* 0x77a20000 */
 #define FB_REGION_SIZE		0x27e0000U	/* mblock-19-framebuffer */
+#endif
 #define FB_PENDING_MAX		16U
 
 struct fb_pending_band {
@@ -497,7 +519,11 @@ static void __iomem *fb_window(void)
  * millisecond to be read.  Two seconds costs a few percent of one core and keeps
  * the screen usable whichever buffer the panel is on.
  */
+#ifdef FB_HEIGHT
+#define FB_MIRROR_BYTES		(FB_STRIDE * FB_HEIGHT)
+#else
 #define FB_MIRROR_BYTES		(FB_STRIDE * 2400U)
+#endif
 #define FB_MIRROR_PERIOD_MS	2000
 
 static struct delayed_work fb_mirror_work;
@@ -507,7 +533,7 @@ static void fb_mirror_fn(struct work_struct *work)
 {
 	void __iomem *win = fb_window();
 
-	if (fb_mirror_on && win &&
+	if (FB_HAVE_CAND1 && fb_mirror_on && win &&
 	    (u64)FB_CAND1 + FB_MIRROR_BYTES <=
 			(u64)FB_REGION_BASE + FB_REGION_SIZE)
 		memcpy(win + (FB_CAND1 - FB_REGION_BASE),
@@ -584,7 +610,8 @@ static void fb_note(unsigned int slot)
 {
 	unsigned int band = FB_NOTE_BASE + slot * FB_NOTE_STEP;
 	fb_band_late(FB_CAND0, band, FB_COLOUR_NOTE);
-	fb_band_late(FB_CAND1, band, FB_COLOUR_NOTE);
+	if (FB_HAVE_CAND1)
+		fb_band_late(FB_CAND1, band, FB_COLOUR_NOTE);
 }
 
 /* One green/red stripe pair per boot stage. */
@@ -595,10 +622,12 @@ static inline void fb_progress(unsigned int stage, bool early)
 
 	if (early) {
 		fb_band_early(FB_CAND0, stage + FB_PROGRESS_BASE, c0);
-		fb_band_early(FB_CAND1, stage + FB_PROGRESS_BASE, c1);
+		if (FB_HAVE_CAND1)
+			fb_band_early(FB_CAND1, stage + FB_PROGRESS_BASE, c1);
 	} else {
 		fb_band_late(FB_CAND0, stage + FB_PROGRESS_BASE, c0);
-		fb_band_late(FB_CAND1, stage + FB_PROGRESS_BASE, c1);
+		if (FB_HAVE_CAND1)
+			fb_band_late(FB_CAND1, stage + FB_PROGRESS_BASE, c1);
 	}
 }
 
@@ -990,8 +1019,8 @@ static void __init fb_probe_display(const char *when)
 		val = readl(map + (pa - page));
 		early_iounmap(map, PAGE_SIZE);
 		pr_info("[mtk-fb] %s = 0x%08x%s\n", regs[i].name, val,
-			val == FB_CAND0 ? "  <- 0x78e0c000, what /chosen uses"
-			: val == FB_CAND1 ? "  <- 0x77a20000, NOT what /chosen uses"
+			val == FB_CAND0 ? "  <- FB_CAND0, what /chosen uses"
+			: val == FB_CAND1 ? "  <- FB_CAND1, NOT what /chosen uses"
 			: regs[i].expect ? "  (canary: block is alive)" : "");
 	}
 }
