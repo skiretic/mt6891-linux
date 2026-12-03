@@ -18,6 +18,8 @@ struct panfrost_devfreq {
 	struct thermal_cooling_device *cooling;
 	struct devfreq_simple_ondemand_data gov_data;
 	bool opp_of_table_added;
+	/* MT6893: the OPP core's own regulator handles have been enabled */
+	bool mt6893_regs_enabled;
 
 	unsigned long current_frequency;
 	unsigned long fast_rate;

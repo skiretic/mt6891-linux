@@ -59,11 +59,26 @@ static struct panfrost_device *chopin_pfdev;
 static struct clk *chopin_core_pll;
 static struct clk *chopin_core_slow;
 
-static int chopin_gpu_set_rate(struct panfrost_device *pfdev, unsigned long hz)
+bool panfrost_mt6893_can_set_rate(struct panfrost_device *pfdev)
+{
+	return chopin_core_pll && chopin_core_slow && pfdev->clock;
+}
+
+/* mfgpll rate if mfg_sel runs on it, else 0 (parked or not described). */
+unsigned long panfrost_mt6893_pll_rate(struct panfrost_device *pfdev)
+{
+	if (!panfrost_mt6893_can_set_rate(pfdev) ||
+	    !clk_is_match(clk_get_parent(pfdev->clock), chopin_core_pll))
+		return 0;
+	return clk_get_rate(chopin_core_pll);
+}
+
+/* Also the OPP config_clks path of the MT6893 devfreq (panfrost_devfreq.c). */
+int panfrost_mt6893_set_rate(struct panfrost_device *pfdev, unsigned long hz)
 {
 	int ret;
 
-	if (!chopin_core_pll || !chopin_core_slow || !pfdev->clock)
+	if (!panfrost_mt6893_can_set_rate(pfdev))
 		return -ENODEV;
 
 	/* Park the GPU on 26 MHz so the PLL is free. */
@@ -99,6 +114,12 @@ static ssize_t core_clk_rate_store(struct device *dev,
 	if (!chopin_pfdev)
 		return -ENODEV;
 
+	/* With GPU rails in DT (RP4 Pro) the clock may only move together with
+	 * the voltage: that is the OPP/devfreq path, never this knob. */
+	if (chopin_pfdev->pfdevfreq.devfreq ||
+	    of_property_present(dev->of_node, "mali-supply"))
+		return -EBUSY;
+
 	ret = kstrtoul(buf, 0, &rate);
 	if (ret)
 		return ret;
@@ -111,7 +132,7 @@ static ssize_t core_clk_rate_store(struct device *dev,
 	dev_info(dev, "chopin: GPU core %lu -> %lu Hz\n",
 		 clk_get_rate(chopin_pfdev->clock), rate);
 
-	ret = chopin_gpu_set_rate(chopin_pfdev, rate);
+	ret = panfrost_mt6893_set_rate(chopin_pfdev, rate);
 	if (ret)
 		return ret;
 
@@ -355,9 +376,12 @@ static void chopin_mtcmos_on(struct panfrost_device *pfdev)
  * buck that feeds the GPU, sram-supply = its SRAM LDO), e.g. the Retroid
  * Pocket 4 Pro, where vgpu11 is not a GPU rail.  Order as the vendor gpufreq
  * driver's mt_gpufreq_buck_control(): VGPU first, then VSRAM_GPU.  The
- * voltages are whatever the regulator constraints applied (no OPP table, so
- * no devfreq on this SoC).  The rails are left on at remove, like the MTCMOS
- * islands, so they never drop under a powered GPU.
+ * voltages are whatever the regulator constraints applied; with an OPP
+ * table, panfrost_devfreq.c then scales both through its own regulator
+ * handles (regulator-min-microvolt must cover the boot clock's OPP, so the
+ * rails come up at a safe level before the first OPP is set).  The rails are
+ * left on at remove, like the MTCMOS islands, so they never drop under a
+ * powered GPU.
  *
  * Returns 1 if the rails were taken from DT, 0 if not described, or an error
  * (-EPROBE_DEFER until the SPMI/MT6315 regulator has probed).

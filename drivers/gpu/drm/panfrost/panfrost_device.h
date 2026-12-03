@@ -257,6 +257,9 @@ static inline bool panfrost_model_eq(struct panfrost_device *pfdev, s32 id)
 int panfrost_unstable_ioctl_check(void);
 
 int panfrost_device_init(struct panfrost_device *pfdev);
+bool panfrost_mt6893_can_set_rate(struct panfrost_device *pfdev);
+unsigned long panfrost_mt6893_pll_rate(struct panfrost_device *pfdev);
+int panfrost_mt6893_set_rate(struct panfrost_device *pfdev, unsigned long hz);
 void panfrost_device_fini(struct panfrost_device *pfdev);
 void panfrost_device_reset(struct panfrost_device *pfdev, bool enable_job_int);
 
