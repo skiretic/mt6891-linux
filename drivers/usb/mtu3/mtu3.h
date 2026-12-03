@@ -225,6 +225,7 @@ struct otg_switch_mtk {
 	bool role_sw_used;
 	bool is_u3_drd;
 	bool manual_drd_enabled;
+	bool phy_host_set;
 };
 
 /**
