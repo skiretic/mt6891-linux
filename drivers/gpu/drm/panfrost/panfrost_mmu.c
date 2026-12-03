@@ -33,6 +33,16 @@ static bool panfrost_legacy_pgtable;
 module_param_named(legacy_pgtable, panfrost_legacy_pgtable, bool, 0644);
 MODULE_PARM_DESC(legacy_pgtable, "Use the legacy Mali LPAE page table format for new contexts even where AARCH64_4K is forced (diagnostic)");
 
+/*
+ * Diagnostic switch (rp4pro): with AArch64 page tables, let the MMU walk the
+ * tables as Non-cacheable instead of write-back + read-allocate, so page
+ * table reads bypass the GPU L2.  Read when a DRM file opens, like
+ * legacy_pgtable.
+ */
+static bool panfrost_ptw_uncached;
+module_param_named(ptw_uncached, panfrost_ptw_uncached, bool, 0644);
+MODULE_PARM_DESC(ptw_uncached, "AArch64 page tables: walk them Non-cacheable (no GPU L2 allocation) for new contexts (diagnostic)");
+
 #define mmu_write(dev, reg, data) writel(data, dev->iomem + reg)
 #define mmu_read(dev, reg) readl(dev->iomem + reg)
 
@@ -253,10 +263,13 @@ static int mmu_cfg_init_aarch64_4k(struct panfrost_mmu *mmu)
 	mmu->cfg.memattr = mair_to_memattr(pgtbl_cfg->arm_lpae_s1_cfg.mair,
 					   pgtbl_cfg->coherent_walk);
 
-	mmu->cfg.transcfg = AS_TRANSCFG_PTW_MEMATTR_WB |
-			    AS_TRANSCFG_PTW_RA |
-			    AS_TRANSCFG_ADRMODE_AARCH64_4K |
+	mmu->cfg.transcfg = AS_TRANSCFG_ADRMODE_AARCH64_4K |
 			    AS_TRANSCFG_INA_BITS(55 - pgtbl_cfg->ias);
+	if (READ_ONCE(panfrost_ptw_uncached))
+		mmu->cfg.transcfg |= AS_TRANSCFG_PTW_MEMATTR_NC;
+	else
+		mmu->cfg.transcfg |= AS_TRANSCFG_PTW_MEMATTR_WB |
+				     AS_TRANSCFG_PTW_RA;
 	if (pgtbl_cfg->coherent_walk)
 		mmu->cfg.transcfg |= AS_TRANSCFG_PTW_SH_OS;
 
@@ -817,12 +830,16 @@ struct panfrost_mmu *panfrost_mmu_ctx_create(struct panfrost_device *pfdev)
 	}
 
 	{
-		static int last_fmt = -1;
+		static int last_mode = -1;
+		bool ptw_nc = fmt == ARM_64_LPAE_S1 && READ_ONCE(panfrost_ptw_uncached);
+		int mode = fmt * 2 + ptw_nc;
 
-		if (READ_ONCE(last_fmt) != fmt) {
-			WRITE_ONCE(last_fmt, fmt);
-			dev_info(pfdev->base.dev, "new contexts use %s page tables\n",
-				 fmt == ARM_64_LPAE_S1 ? "AArch64 4K" : "legacy Mali LPAE");
+		if (READ_ONCE(last_mode) != mode) {
+			WRITE_ONCE(last_mode, mode);
+			dev_info(pfdev->base.dev, "new contexts use %s page tables%s\n",
+				 fmt == ARM_64_LPAE_S1 ? "AArch64 4K" : "legacy Mali LPAE",
+				 fmt != ARM_64_LPAE_S1 ? "" :
+				 ptw_nc ? ", table walks Non-cacheable" : ", table walks write-back");
 		}
 	}
 
