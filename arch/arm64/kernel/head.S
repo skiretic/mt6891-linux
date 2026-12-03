@@ -125,9 +125,26 @@
  * kernel got even when every log channel fails.  Constants must match
  * drivers/misc/mtk-logstore-console.c (FB_CAND0/1, FB_STRIDE, FB_BAND_LINES).
  */
+#ifdef CONFIG_MT6893_EMBEDDED_DTB_RP4PRO
+/*
+ * Retroid Pocket 4 Pro: LK scans one of two 750x1334 BGRA buffers with a
+ * 3072-byte pitch out of OVL "module 1" layer 0 (expdb LK log):
+ *   0x7eb90000 - every fastboot-mode session (mt_disp_update: 0x7eb90000),
+ *                so the likely live buffer after "fastboot boot";
+ *   0x7e3b0000 - normal boot, after mt_disp_show_boot_logo.
+ * Green stripes = 0x7eb90000 is live, red = 0x7e3b0000 is live.
+ */
+#define BC_FB0		0x7eb90000
+#define BC_FB1		0x7e3b0000
+#define BC_FB_STRIDE	3072
+#else
+#define BC_FB0		0x78e0c000
+#define BC_FB1		0x77a20000
+#define BC_FB_STRIDE	4352
+#endif
 	.macro	fb_band	base, stage, col_even, col_odd
-	ldr	x14, =\base + (\stage * 16 * 4352)
-	ldr	x15, =16 * 4352 / 4
+	ldr	x14, =\base + (\stage * 16 * BC_FB_STRIDE)
+	ldr	x15, =16 * BC_FB_STRIDE / 4
 	.if ((\stage) % 2)
 	ldr	w16, =\col_odd
 	.else
@@ -156,18 +173,20 @@
 	str	w10, [x9]
 	ldr	x9, =0x7ffbf000 + 0x3e800
 	str	w10, [x9]
-	ldr	x14, =0x78e0c000
-	ldr	x15, =96 * 4352 / 4
+	ldr	x14, =BC_FB0
+	ldr	x15, =96 * BC_FB_STRIDE / 4
 	ldr	w16, =0xff0000ff
 7:	str	w16, [x14], #4
 	subs	x15, x15, #1
 	b.ne	7b
-	ldr	x14, =0x77a20000
-	ldr	x15, =96 * 4352 / 4
+#if BC_FB1 != BC_FB0
+	ldr	x14, =BC_FB1
+	ldr	x15, =96 * BC_FB_STRIDE / 4
 	ldr	w16, =0xff0000ff
 7:	str	w16, [x14], #4
 	subs	x15, x15, #1
 	b.ne	7b
+#endif
 	dmb	sy
 	.endm
 
@@ -204,8 +223,10 @@
 	dmb	sy
 
 	/* and the same stage, on the panel */
-	fb_band	0x78e0c000, \stage, 0xff00ff00, 0xff00a000
-	fb_band	0x77a20000, \stage, 0xffff0000, 0xffa00000
+	fb_band	BC_FB0, \stage, 0xff00ff00, 0xff00a000
+#if BC_FB1 != BC_FB0
+	fb_band	BC_FB1, \stage, 0xffff0000, 0xffa00000
+#endif
 	dmb	sy
 	.endm
 

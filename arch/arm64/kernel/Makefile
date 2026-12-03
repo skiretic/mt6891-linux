@@ -95,5 +95,10 @@ subdir- += vdso vdso32
 obj-y += chopin-dtb.o
 # Build a private copy via the standard DTC rules, including DTS dependencies.
 # This also keeps parallel Image and dtbs builds from writing the same file.
-targets += chopin-board.dtb
-$(obj)/chopin-dtb.o: $(obj)/chopin-board.dtb
+# The board is picked in Kconfig (MT6893_EMBEDDED_DTB_*); chopin-dtb.S
+# includes the matching file.
+board-dtb-$(CONFIG_MT6893_EMBEDDED_DTB_CHOPIN)	:= chopin-board.dtb
+board-dtb-$(CONFIG_MT6893_EMBEDDED_DTB_RP4PRO)	:= rp4pro-board.dtb
+board-dtb-y ?= chopin-board.dtb
+targets += $(board-dtb-y)
+$(obj)/chopin-dtb.o: $(obj)/$(board-dtb-y)

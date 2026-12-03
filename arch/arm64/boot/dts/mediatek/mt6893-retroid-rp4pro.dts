@@ -1,0 +1,371 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/*
+ * Retroid Pocket 4 Pro (MT6893 family, board tb8797p1_64_k419)
+ *
+ * First-boot board tree.  Goal: a kernel console on the panel through the
+ * framebuffer LK leaves scanning out, a USB ACM gadget, and the gamepad MCU on
+ * UART1.  Everything that could reprogram or power down the display path, or
+ * touch rails/buses this board wires differently from chopin, is disabled.
+ *
+ * The kernel does not use the FDT LK hands over: setup_arch() swaps in this
+ * tree (arch/arm64/kernel/rp4pro-board.dts -> chopin-dtb.S, selected by
+ * CONFIG_MT6893_EMBEDDED_DTB_RP4PRO).  Consequences:
+ *  - /memory and /chosen bootargs/initrd were already consumed from LK's tree
+ *    before the swap (setup_machine_fdt), so LK's DRAM size and initrd
+ *    location stay in force; this file must NOT carry linux,initrd-* (a second
+ *    early_init_dt_scan_chosen() would overwrite LK's values with them).
+ *  - reserved-memory is taken from THIS tree, so it must match LK's mblock
+ *    layout.  The fixed-address entries below are copied from the live stock
+ *    tree (device-snapshot/live.dts, LK-patched, fw 167).
+ *
+ * Sources: /Volumes/external2/rp4pro/research/first-boot.md (OBS/INF tags).
+ */
+
+/dts-v1/;
+
+#include <dt-bindings/gpio/gpio.h>
+#include <dt-bindings/phy/phy.h>
+#include "mt6893.dtsi"
+
+/ {
+	model = "Retroid Pocket 4 Pro";
+	compatible = "retroid,rp4pro", "mediatek,mt6893";
+	interrupt-parent = <&gic>;
+	#address-cells = <2>;
+	#size-cells = <2>;
+
+	aliases {
+		serial0 = &apuart0;
+		serial1 = &apuart1;
+	};
+
+	chosen: chosen {
+		#address-cells = <2>;
+		#size-cells = <2>;
+		ranges;
+		/* cmdline comes from CONFIG_CMDLINE (CONFIG_CMDLINE_FORCE=y) */
+		stdout-path = "serial0:921600n8";
+
+		/*
+		 * LK's boot framebuffer.  OVL "module 1" layer 0 scans a
+		 * 750x1334 eBGRA8888 buffer with pitch 3072 (expdb LK log).
+		 * In fastboot mode LK draws into 0x7eb90000 (every fastboot
+		 * session logs "mt_disp_update: 0x7eb90000"); a normal boot
+		 * switches to 0x7e3b0000 at mt_disp_show_boot_logo.  This
+		 * board boots via "fastboot boot", so fbcon goes to 0x7eb90000
+		 * and drivers/misc/mtk-logstore-console.c mirrors it into
+		 * 0x7e3b0000 every 2 s.  BGRA in memory = a8r8g8b8 (simplefb
+		 * sets alpha to 0xff in its palette).
+		 */
+		framebuffer@7eb90000 {
+			compatible = "simple-framebuffer";
+			reg = <0x0 0x7eb90000 0x0 0x3e9000>;	/* 3072 * 1334 */
+			width = <750>;
+			height = <1334>;
+			stride = <3072>;
+			format = "a8r8g8b8";
+			status = "okay";
+		};
+	};
+
+	/*
+	 * LK patches /memory (live: reg = <0 0x40000000 2 0>, 8 GiB = 2 ranks
+	 * x 4 GiB) and setup_machine_fdt() reads it from LK's tree before the
+	 * swap, so this node is informational; it matches LK.
+	 */
+	memory@40000000 {
+		device_type = "memory";
+		reg = <0x0 0x40000000 0x2 0x0>;
+	};
+
+	/*
+	 * Fixed LK mblock reservations, copied from the live stock tree
+	 * (live.dts:3454-3693).  no-map exactly as LK sets it, except the
+	 * framebuffer, which is made no-map so simplefb can ioremap it.
+	 * Dynamically placed vendor pools (ssmr cma, ion, consys, wifi, gps,
+	 * sspm/mcupm/adsp/scp share, dram dummy reads) are omitted: nothing
+	 * in this kernel uses them.
+	 */
+	reserved_memory: reserved-memory {
+		#address-cells = <2>;
+		#size-cells = <2>;
+		ranges;
+
+		mblock-1-dramc-rk0@13ffff000 {
+			reg = <0x1 0x3ffff000 0x0 0x1000>;
+			no-map;
+		};
+		mblock-2-emi_mbist_buf@7ffff000 {
+			reg = <0x0 0x7ffff000 0x0 0x1000>;
+			no-map;
+		};
+		mblock-3-gz@7f600000 {
+			reg = <0x0 0x7f600000 0x0 0x800000>;
+			no-map;
+		};
+		mblock-4-gz-log@7f400000 {
+			reg = <0x0 0x7f400000 0x0 0x41000>;
+		};
+		/* log_store ring: mapped on purpose (mtk-logstore-console) */
+		mblock-5-log_store@7ffbf000 {
+			compatible = "mediatek,log_store";
+			reg = <0x0 0x7ffbf000 0x0 0x40000>;
+		};
+		mblock-6-atf-reserved@48c00000 {
+			reg = <0x0 0x48c00000 0x0 0x200000>;
+			no-map;
+		};
+		mblock-7-atf-ramdump-reserved@bff80000 {
+			reg = <0x0 0xbff80000 0x0 0x80000>;
+			no-map;
+		};
+		mblock-8-atf-log-reserved@bfe00000 {
+			reg = <0x0 0xbfe00000 0x0 0x40000>;
+			no-map;
+		};
+		mblock-9-tee-secmem@7f000000 {
+			reg = <0x0 0x7f000000 0x0 0x400000>;
+			no-map;
+		};
+		mblock-10-SSPM-reserved@7feb0000 {
+			reg = <0x0 0x7feb0000 0x0 0x100000>;
+			no-map;
+		};
+		mblock-11-MCUPM-reserved@7f500000 {
+			reg = <0x0 0x7f500000 0x0 0x100000>;
+			no-map;
+		};
+		mblock-12-PICACHU@5ff00000 {
+			reg = <0x0 0x5ff00000 0x0 0x80000>;
+			no-map;
+		};
+		mblock-13-aee_debug_kinfo@48080000 {
+			reg = <0x0 0x48080000 0x0 0x10000>;
+			no-map;
+		};
+		/*
+		 * LK's pstore region.  ramoops is attached to it from the
+		 * cmdline (ramoops.mem_address=0x48090000 ...) with the stock
+		 * layout, as chopin does; no "ramoops" node here so the two
+		 * cannot disagree.
+		 */
+		mblock-14-pstore@48090000 {
+			reg = <0x0 0x48090000 0x0 0xe0000>;
+			no-map;
+		};
+		mblock-15-minirdump@48170000 {
+			reg = <0x0 0x48170000 0x0 0x10000>;
+			no-map;
+		};
+		mblock-16-pl-drambuf@48f00000 {
+			reg = <0x0 0x48f00000 0x0 0x100000>;
+		};
+		mblock-17-pl-boottag@49000000 {
+			reg = <0x0 0x49000000 0x0 0x100000>;
+		};
+		/* LK: "FB base = 0x7e3b0000, FB size = 0xc4e000" */
+		mblock-18-framebuffer@7e3b0000 {
+			reg = <0x0 0x7e3b0000 0x0 0xc4e000>;
+			no-map;
+		};
+		mblock-19-vpu_binary@be0b0000 {
+			reg = <0x0 0xbe0b0000 0x0 0x1d50000>;
+			no-map;
+		};
+		mblock-20-SPM-reserved@77ff0000 {
+			reg = <0x0 0x77ff0000 0x0 0x10000>;
+			no-map;
+		};
+		mblock-21-SCP-reserved@9fb00000 {
+			reg = <0x0 0x9fb00000 0x0 0x400000>;
+			no-map;
+		};
+		mblock-22-DPM-reserved@ffe60000 {
+			reg = <0x0 0xffe60000 0x0 0x190000>;
+			no-map;
+		};
+		mblock-23-lk_addr_mrdump@48200000 {
+			reg = <0x0 0x48200000 0x0 0x900000>;
+			no-map;
+		};
+		/* LK's own FDT (x0 at kernel entry); read once in setup_arch() */
+		mblock-24-dtb_addr_mrdump@47c80000 {
+			reg = <0x0 0x47c80000 0x0 0x80000>;
+		};
+		/*
+		 * Present in LK's mblock_reserve list but not in the live tree
+		 * (the stock kernel had them as holes in /proc/iomem):
+		 * logo_db_addr_pa 0x7d3b0000+0x1000000 and
+		 * display-others_logo_fb-addr 0x7cfc0000+0x3f0000 (expdb).
+		 * Kept out of the allocator: the display pipe may still read
+		 * them at handoff.
+		 */
+		lk-logo-db@7d3b0000 {
+			reg = <0x0 0x7d3b0000 0x0 0x1000000>;
+			no-map;
+		};
+		lk-display-others-logo-fb@7cfc0000 {
+			reg = <0x0 0x7cfc0000 0x0 0x3f0000>;
+			no-map;
+		};
+
+		/* referenced by the dtsi wifi node, which is disabled here */
+		wifi_mem: wifi-reserve-memory {
+			compatible = "shared-dma-pool";
+			no-map;
+			size = <0x0 0xf20000>;
+			alignment = <0x0 0x1000000>;
+			alloc-ranges = <0x0 0x40000000 0x0 0x80000000>;
+			status = "disabled";
+		};
+	};
+
+	gic: interrupt-controller {
+		compatible = "arm,gic-v3";
+		#interrupt-cells = <3>;
+		#address-cells = <2>;
+		#size-cells = <2>;
+		#redistributor-regions = <1>;
+		interrupt-parent = <&gic>;
+		interrupt-controller;
+		reg = <0x0 0xc000000 0x0 0x40000>,
+		      <0x0 0xc040000 0x0 0x200000>;
+		interrupts = <1 9 4>;
+		phandle = <0x01>;
+	};
+
+	clocks {
+		clk_null: clk_null {
+			compatible = "fixed-clock";
+			#clock-cells = <0>;
+			clock-frequency = <0>;
+			phandle = <0xfc>;
+		};
+		clk26m: clk26m {
+			compatible = "fixed-clock";
+			#clock-cells = <0>;
+			clock-frequency = <26000000>;
+			phandle = <0x3b>;
+		};
+		clk12m: clk12m {
+			compatible = "fixed-clock";
+			#clock-cells = <0>;
+			clock-frequency = <12000000>;
+			phandle = <0x74>;
+		};
+		clk32k: clk32k {
+			compatible = "fixed-clock";
+			#clock-cells = <0>;
+			clock-frequency = <32000>;
+			phandle = <0xfd>;
+		};
+	};
+
+	/* chopin: USB device port supply; the PHY rail is left as LK set it */
+	vusb33: regulator-vusb33 {
+		compatible = "regulator-fixed";
+		regulator-name = "vusb33";
+		regulator-min-microvolt = <3300000>;
+		regulator-max-microvolt = <3300000>;
+		regulator-always-on;
+	};
+
+	/* chopin's working USB2 PHY description (same SoC block) */
+	tphy: t-phy@11e40000 {
+		compatible = "mediatek,mt6785-tphy", "mediatek,generic-tphy-v2";
+		#address-cells = <1>;
+		#size-cells = <1>;
+		ranges = <0x0 0x0 0x11e40000 0x1000>;
+		status = "okay";
+
+		u2port: usb-phy@0 {
+			reg = <0x0 0x1000>;
+			clocks = <&clk26m>;
+			clock-names = "ref";
+			#phy-cells = <1>;
+			mediatek,eye-vrt = <4>;
+			mediatek,eye-term = <4>;
+			mediatek,intr = <0x1e>;
+			mediatek,discth = <7>;
+			mediatek,force-session-valid;
+			status = "okay";
+		};
+	};
+};
+
+/* ---------------------------------------------------------------- console */
+
+/* UART0: stock debug console, ttyS0 921600 (stock cmdline).  Pads UNK. */
+&apuart0 {
+	status = "okay";
+};
+
+/*
+ * UART1 (GPIO94 RX / GPIO95 TX, muxed by LK): the controls MCU, 115200 8N1
+ * (controller-re.md D2-D4).  GPIO22 is the MCU power line the stock
+ * "mcupower" sysfs toggles (controller-re.md D8, panel-nt36672a.md 2).
+ */
+&apuart1 {
+	status = "okay";
+
+	gamepad {
+		compatible = "retroid,rp4pro-gamepad";
+		power-gpios = <&pio 22 GPIO_ACTIVE_HIGH>;
+	};
+};
+
+/* ------------------------------------------------------------------- USB */
+
+/*
+ * mtu3 gadget, chopin's approach verbatim (mt6893.dtsi usb@11201000: otg +
+ * usb-role-switch defaulting to peripheral, no vbus-supply, high-speed).
+ * Only the PHY reference is rewritten: the dtsi spells PHY_TYPE_USB2 as
+ * "&mt6360_pmu" (whose chopin phandle happens to be 3).  No TCPC is described,
+ * so the role stays at the default (peripheral).
+ */
+&{/usb@11201000} {
+	phys = <&u2port PHY_TYPE_USB2>;
+};
+
+/* vendor duplicates of the same block: keep them unbound */
+&mtu3_0 {
+	status = "disabled";
+	/delete-property/ extcon;
+};
+
+/* ------------------------------------------------------ disabled for now */
+
+/* storage: not needed for an initramfs boot; RP4 UFS vcc wiring differs */
+&ufshci {
+	status = "disabled";
+	/delete-property/ vcc-supply;
+};
+
+&mmc0 {
+	status = "disabled";
+	/delete-property/ vmmc-supply;
+	/delete-property/ vqmmc-supply;
+};
+
+&msdc1 {
+	status = "disabled";
+	/delete-property/ vmmc-supply;
+	/delete-property/ vqmmc-supply;
+};
+
+&wifi {
+	status = "disabled";
+	/delete-property/ memory-region;
+};
+
+/*
+ * SPMI / MT6315: the CPU/GPU/VCORE bucks.  Slave ids on the RP4 (6/7/3) are
+ * not yet checked against chopin; a wrong mapping would let the regulator core
+ * move a CPU rail.  Off: CPUs stay at LK's operating point.
+ */
+&spmi_bus {
+	status = "disabled";
+};
+
+/* display/MM: left exactly as LK programmed it (see the generated list) */
+#include "mt6893-retroid-rp4pro-disabled.dtsi"
