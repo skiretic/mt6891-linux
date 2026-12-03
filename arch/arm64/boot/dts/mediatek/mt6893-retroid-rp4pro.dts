@@ -68,20 +68,12 @@
 			stride = <3072>;
 			format = "a8r8g8b8";
 			/*
-			 * simpledrm reads the panel's mounting from here:
-			 * rotation 90 = "Right Side Up", which the DRM fbdev
-			 * client turns into FB_ROTATE_CW, the same as
-			 * fbcon=rotate:1 (D-pad on the left).  Compositors read
-			 * it from the connector's "panel orientation" property.
+			 * No "panel" phandle: fw_devlink turned it into a supplier
+			 * link and simpledrm deferred forever on a /panel node no
+			 * driver binds (run 5).  Rotation stays fbcon=rotate:1.
 			 */
-			panel = <&rp4_panel>;
 			status = "okay";
 		};
-	};
-
-	/* Physical panel description for simpledrm (no driver binds it). */
-	rp4_panel: panel {
-		rotation = <90>;
 	};
 
 	/*
