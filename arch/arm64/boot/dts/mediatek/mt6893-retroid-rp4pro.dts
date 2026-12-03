@@ -524,10 +524,52 @@
 
 /* ------------------------------------------------------ disabled for now */
 
-/* storage: not needed for an initramfs boot; RP4 UFS vcc wiring differs */
+/*
+ * UFS (research/ufs-bringup.md).  SK hynix HN8T05DEHKX073, UFS 3.1 class.
+ * Stock fw 167 (OBS): ufshci vcc-supply = MT6359 VEMC (live.dts:6378 ->
+ * phandle 0x76 = ldo_vemc, live.dts:598-604); no vccq/vccq2 supply ("Unable
+ * to find vccq-supply ... assuming enabled", dmesg.txt), VUFS 1.8 V LDO and
+ * the 1.2 V ext_buck_vufs12 (i2c6 @0x56) stay as LK left them.  LUN 0/1 =
+ * 4 MiB boot LUs (sda/sdb, preloader), LUN 2 = main LU (sdc, GPT).
+ *
+ * The PMIC is an MT6359P (HWCID 0x5930, dmesg.txt), so the mainline driver
+ * takes its VEMC from node "ldo_vemc_1"; the dtsi's "ldo_vemc" node never
+ * binds.  VEMC and VUFS are marked always-on: the host never switches the
+ * UFS rails off (mediatek,ufs-broken-vcc keeps vcc on as well), and no
+ * voltage is requested (min != max, no apply).
+ *
+ * Writes and power features are fenced in the UFS core (ufshcd_core.wp_guard
+ * and conservative_pm, both on by default).  Auto-hibern8 is also switched
+ * off here, the vendor way.  freq-table-hz stays all-zero: the driver never
+ * changes ufs_sel.
+ */
+&regulators {
+	mt_pmic_vemc_1_ldo_reg: ldo_vemc_1 {
+		regulator-name = "vemc";
+		regulator-min-microvolt = <2500000>;
+		regulator-max-microvolt = <3300000>;
+		regulator-always-on;
+	};
+};
+
+&mt_pmic_vufs_ldo_reg {
+	regulator-always-on;
+};
+
 &ufshci {
-	status = "disabled";
-	/delete-property/ vcc-supply;
+	status = "okay";
+	vcc-supply = <&mt_pmic_vemc_1_ldo_reg>;
+	mediatek,ufs-disable-ah8;
+	/delete-property/ mediatek,auto-hibern8-timer;
+	/delete-property/ mediatek,rpm-enable;
+	/delete-property/ mediatek,rpm-autosuspend-delay;
+	/delete-property/ mediatek,rpm-level;
+	/delete-property/ mediatek,spm-level;
+	/delete-property/ vcc-fixed-regulator;
+};
+
+&{/ufs_mphy@11fa0000} {
+	status = "okay";
 };
 
 &mmc0 {

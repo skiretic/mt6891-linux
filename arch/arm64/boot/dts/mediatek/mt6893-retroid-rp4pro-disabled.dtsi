@@ -85,8 +85,8 @@
 &i2c12 { status = "disabled"; };
 &i2c13 { status = "disabled"; };
 
-/* UFS PHY (UFS off); SCPSYS power domains: no consumer needs them, and
+/* SCPSYS power domains: no consumer needs them, and
  * leaving the controller unbound means no SPM power register is written,
- * so the display domain stays exactly as LK set it */
-&{/ufs_mphy@11fa0000} { status = "disabled"; };
+ * so the display domain stays exactly as LK set it.  (The UFS PHY is
+ * enabled in the board file now, rp4pro-ufs.) */
 &{/syscon@10006000/power-controller} { status = "disabled"; };
