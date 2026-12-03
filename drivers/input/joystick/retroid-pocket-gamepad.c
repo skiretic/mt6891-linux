@@ -29,7 +29,9 @@
 #include <linux/delay.h>
 #include <linux/gpio/consumer.h>
 #include <linux/input.h>
+#include <linux/jiffies.h>
 #include <linux/kernel.h>
+#include <linux/math.h>
 #include <linux/minmax.h>
 #include <linux/mod_devicetable.h>
 #include <linux/module.h>
@@ -60,10 +62,33 @@
 /* Raw ranges observed on the device. */
 #define RPG_STICK_MAX		1400
 #define RPG_STICK_FUZZ		4
-#define RPG_STICK_FLAT		64
+#define RPG_STICK_FLAT		0	/* the driver applies the deadzone itself */
+#define RPG_RECENTER_STILL	16	/* "nearly unchanged": max drift in the window */
+#define RPG_RECENTER_MS		3000	/* stillness needed before adopting a center */
+#define RPG_RECENTER_LIMIT	400	/* never move a center further than this */
 #define RPG_TRIG_REST		1830	/* raw value with the trigger released */
 #define RPG_TRIG_RANGE		1500	/* rest - fully pressed, rounded up */
 #define RPG_TRIG_FLAT		40
+
+/*
+ * Software stick calibration.  Both sticks of the unit under test rest off
+ * center (the right one drifts mechanically), so the driver subtracts a
+ * per-stick center and applies a radial deadzone, rescaling the rest of the
+ * travel to the full range.  All three parameters are writable at runtime
+ * under /sys/module/retroid_pocket_gamepad/parameters/.
+ */
+static unsigned int deadzone_left = 64;
+module_param(deadzone_left, uint, 0644);
+MODULE_PARM_DESC(deadzone_left, "Left stick radial deadzone, raw units of 1400 (default 64)");
+
+static unsigned int deadzone_right = 96;
+module_param(deadzone_right, uint, 0644);
+MODULE_PARM_DESC(deadzone_right, "Right stick radial deadzone, raw units of 1400 (default 96)");
+
+static bool auto_recenter = true;
+module_param(auto_recenter, bool, 0644);
+MODULE_PARM_DESC(auto_recenter,
+		 "Adopt a stick's resting position as its center after 3 s of stillness within 2x deadzone");
 
 static const u8 rpg_magic[4] = { 0xa5, 0xd3, 0x5a, 0x3d };
 
@@ -95,6 +120,15 @@ static const unsigned int rpg_buttons[16] = {
 	BTN_TL,		/*  0  L1 */
 };
 
+struct rpg_stick {
+	const char *name;
+	int cx, cy;		/* adopted center, report coordinates */
+	int rx, ry;		/* reference sample of the current still window */
+	long sx, sy;		/* sums over the still window */
+	unsigned int n;
+	unsigned long t0;	/* jiffies at the start of the still window */
+};
+
 struct rpg {
 	struct serdev_device *serdev;
 	struct input_dev *input;
@@ -107,6 +141,7 @@ struct rpg {
 	u8 rx_buf[RPG_BUF_LEN];
 	size_t rx_len;
 	bool configured;
+	struct rpg_stick left, right;
 };
 
 static int rpg_send(struct rpg *rpg, const u8 *payload, u16 len)
@@ -184,6 +219,80 @@ static void rpg_handle_ctrl(struct rpg *rpg, const u8 *p, u16 len)
 	}
 }
 
+static void rpg_stick_window_reset(struct rpg_stick *st, int x, int y)
+{
+	st->rx = x;
+	st->ry = y;
+	st->sx = 0;
+	st->sy = 0;
+	st->n = 0;
+	st->t0 = jiffies;
+}
+
+/*
+ * Slow auto-recenter: while the stick stays within 2x deadzone of its center
+ * and moves less than RPG_RECENTER_STILL for RPG_RECENTER_MS, adopt the mean
+ * position of that window as the new center.  Any larger movement restarts
+ * the window.
+ */
+static void rpg_stick_track(struct rpg *rpg, struct rpg_stick *st, int x, int y,
+			    unsigned int dz)
+{
+	long dx = x - st->cx, dy = y - st->cy;
+	long lim = 2L * dz;
+	int nx, ny;
+
+	if (!READ_ONCE(auto_recenter) || !dz ||
+	    dx * dx + dy * dy > lim * lim ||
+	    abs(x - st->rx) > RPG_RECENTER_STILL ||
+	    abs(y - st->ry) > RPG_RECENTER_STILL) {
+		rpg_stick_window_reset(st, x, y);
+		return;
+	}
+
+	st->sx += x;
+	st->sy += y;
+	st->n++;
+	if (time_before(jiffies, st->t0 + msecs_to_jiffies(RPG_RECENTER_MS)) || !st->n)
+		return;
+
+	nx = clamp_t(int, st->sx / (long)st->n, -RPG_RECENTER_LIMIT, RPG_RECENTER_LIMIT);
+	ny = clamp_t(int, st->sy / (long)st->n, -RPG_RECENTER_LIMIT, RPG_RECENTER_LIMIT);
+	if (abs(nx - st->cx) > 2 || abs(ny - st->cy) > 2) {
+		dev_info_ratelimited(&rpg->serdev->dev,
+				     "%s stick center (%d,%d) -> (%d,%d)\n",
+				     st->name, st->cx, st->cy, nx, ny);
+		st->cx = nx;
+		st->cy = ny;
+	}
+	rpg_stick_window_reset(st, x, y);
+}
+
+/* Center, radial deadzone, rescale to the full range. */
+static void rpg_stick_report(struct rpg *rpg, struct rpg_stick *st,
+			     unsigned int code_x, unsigned int code_y,
+			     int x, int y, unsigned int dz)
+{
+	long dx, dy, mag, span;
+
+	dz = min_t(unsigned int, dz, RPG_STICK_MAX - 1);
+	rpg_stick_track(rpg, st, x, y, dz);
+
+	dx = x - st->cx;
+	dy = y - st->cy;
+	mag = int_sqrt(dx * dx + dy * dy);
+	if (mag <= dz) {
+		dx = 0;
+		dy = 0;
+	} else {
+		span = RPG_STICK_MAX - dz;
+		dx = dx * min_t(long, mag - dz, span) * RPG_STICK_MAX / (span * mag);
+		dy = dy * min_t(long, mag - dz, span) * RPG_STICK_MAX / (span * mag);
+	}
+	input_report_abs(rpg->input, code_x, clamp_t(int, dx, -RPG_STICK_MAX, RPG_STICK_MAX));
+	input_report_abs(rpg->input, code_y, clamp_t(int, dy, -RPG_STICK_MAX, RPG_STICK_MAX));
+}
+
 static void rpg_handle_input(struct rpg *rpg, const u8 *p)
 {
 	struct input_dev *input = rpg->input;
@@ -199,12 +308,10 @@ static void rpg_handle_input(struct rpg *rpg, const u8 *p)
 	for (i = 0; i < 16; i++)
 		input_report_key(input, rpg_buttons[i], bits & BIT(15 - i));
 
-	input_report_abs(input, ABS_X, clamp_t(int, lx, -RPG_STICK_MAX, RPG_STICK_MAX));
-	input_report_abs(input, ABS_Y, clamp_t(int, invert_y ? -ly : ly,
-					       -RPG_STICK_MAX, RPG_STICK_MAX));
-	input_report_abs(input, ABS_RX, clamp_t(int, rx, -RPG_STICK_MAX, RPG_STICK_MAX));
-	input_report_abs(input, ABS_RY, clamp_t(int, invert_y ? -ry : ry,
-						-RPG_STICK_MAX, RPG_STICK_MAX));
+	rpg_stick_report(rpg, &rpg->left, ABS_X, ABS_Y, lx, invert_y ? -ly : ly,
+			 READ_ONCE(deadzone_left));
+	rpg_stick_report(rpg, &rpg->right, ABS_RX, ABS_RY, rx, invert_y ? -ry : ry,
+			 READ_ONCE(deadzone_right));
 	input_report_abs(input, ABS_Z, clamp_t(int, RPG_TRIG_REST - l2, 0, RPG_TRIG_RANGE));
 	input_report_abs(input, ABS_RZ, clamp_t(int, RPG_TRIG_REST - r2, 0, RPG_TRIG_RANGE));
 	input_sync(input);
@@ -318,6 +425,10 @@ static int rpg_probe(struct serdev_device *serdev)
 		return -ENOMEM;
 
 	rpg->serdev = serdev;
+	rpg->left.name = "left";
+	rpg->right.name = "right";
+	rpg->left.t0 = jiffies;
+	rpg->right.t0 = jiffies;
 	mutex_init(&rpg->tx_lock);
 	serdev_device_set_drvdata(serdev, rpg);
 
