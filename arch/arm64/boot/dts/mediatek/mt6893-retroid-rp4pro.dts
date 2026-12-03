@@ -353,6 +353,15 @@
  */
 &toprgu {
 	compatible = "mediatek,mt6589-wdt", "mediatek,toprgu", "syscon", "simple-mfd";
+	/*
+	 * Hang recovery: LK leaves this watchdog running (mode 0x7d) and
+	 * mtk-wdt keeps it fed from the kernel; systemd takes it over with
+	 * RuntimeWatchdogSec.  The stock node (live.dts watchdog@10007000)
+	 * has no interrupt: the bark line belongs to ATF (FIQ).  Without
+	 * one, mtk-wdt runs without pretimeout and clears IRQ/dual mode,
+	 * so an expiry is a plain TOPRGU reset (no detour through ATF).
+	 */
+	/delete-property/ interrupts;
 
 	reboot-mode {
 		compatible = "syscon-reboot-mode";
