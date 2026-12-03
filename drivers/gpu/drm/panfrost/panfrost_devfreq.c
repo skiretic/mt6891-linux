@@ -222,6 +222,14 @@ static int mt6893_opp_config_regulators(struct device *dev,
 	return 0;
 }
 
+/*
+ * rp4pro: log the first dvfs_log real GPU clock changes (time-stamps the
+ * 350 -> 836 MHz ramp against the first fault in the live log).  0 = off.
+ */
+static int panfrost_dvfs_log = 200;
+module_param_named(dvfs_log, panfrost_dvfs_log, int, 0644);
+MODULE_PARM_DESC(dvfs_log, "Log this many more GPU clock changes (diagnostic)");
+
 static int mt6893_opp_config_clks(struct device *dev,
 				  struct opp_table *opp_table,
 				  struct dev_pm_opp *opp, void *data,
@@ -235,6 +243,11 @@ static int mt6893_opp_config_clks(struct device *dev,
 	if (cur && abs((long)cur - (long)freq) < 1000000)
 		return 0;
 
+	if (READ_ONCE(panfrost_dvfs_log) > 0) {
+		WRITE_ONCE(panfrost_dvfs_log, READ_ONCE(panfrost_dvfs_log) - 1);
+		dev_info(dev, "dvfs %lu -> %lu MHz (%s)\n", cur / 1000000,
+			 freq / 1000000, scaling_down ? "down" : "up");
+	}
 	return panfrost_mt6893_set_rate(pfdev, freq);
 }
 
