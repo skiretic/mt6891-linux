@@ -15,7 +15,9 @@ MODULE_NAME := wmt_chrdev_wifi
 KBUILD_MODPOST_FAIL_ON_WARNINGS := y
 # Mainline built-in mode: WMT WiFi char dev is started by
 # do_connectivity_driver_init() after conninfra/consys is ready.
+ifeq ($(CONFIG_MTK_COMBO_WIFI),y)
 ccflags-y += -DMTK_WCN_BUILT_IN_DRIVER
+endif
 
 ccflags-y += \
     -I$(src)/../compat/include \
@@ -58,8 +60,7 @@ ifeq ($(CONFIG_WLAN_DRV_BUILD_IN),y)
 $(warning $(MODULE_NAME) build-in boot.img)
 obj-y += $(MODULE_NAME).o
 else
-$(warning $(MODULE_NAME) is kernel module)
-obj-y += $(MODULE_NAME).o
+obj-$(CONFIG_MTK_COMBO_WIFI) += $(MODULE_NAME).o
 endif
 
 # Wi-Fi character device driver
