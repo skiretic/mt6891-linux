@@ -1,0 +1,10 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/*
+ * Retroid Pocket 4 Pro, display stage B + GPU stage 2 (image 10): the
+ * mediatek_v2 DRM tree (mt6893-retroid-rp4pro-drm.dts, which includes the
+ * board tree with SPMI, backlight, fan/thermal, MCUPM node and touch) plus the
+ * Mali-G77 node and its fixed rails (mt6893-retroid-rp4pro-gpu.dtsi).
+ */
+
+#include "mt6893-retroid-rp4pro-drm.dts"
+#include "mt6893-retroid-rp4pro-gpu.dtsi"
