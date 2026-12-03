@@ -1045,11 +1045,23 @@ static int mt6359_accdet_probe(struct platform_device *pdev)
 	return 0;
 }
 
+/*
+ * mt6397-core registers the MT6359 cell as "mt6359-accdet"; without an id
+ * table that name never matched the driver name below, so the driver never
+ * bound to the PMIC child.
+ */
+static const struct platform_device_id mt6359_accdet_ids[] = {
+	{ .name = "mt6359-accdet" },
+	{ /* sentinel */ }
+};
+MODULE_DEVICE_TABLE(platform, mt6359_accdet_ids);
+
 static struct platform_driver mt6359_accdet_driver = {
 	.driver = {
 		.name = "pmic-codec-accdet",
 	},
 	.probe = mt6359_accdet_probe,
+	.id_table = mt6359_accdet_ids,
 };
 
 module_platform_driver(mt6359_accdet_driver)
