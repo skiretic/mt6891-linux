@@ -7,6 +7,7 @@
  */
 
 #include <dt-bindings/iio/adc/mediatek,mt6359-auxadc.h>
+#include <dt-bindings/leds/common.h>
 
 /*
  * Battery: the stock kernel uses the MT6359 fuel gauge (gauge 3.0 + the closed
@@ -73,5 +74,55 @@
 		haptic-supply = <&mt_pmic_vibr_ldo_reg>;
 		min-microvolt = <1200000>;
 		max-microvolt = <3300000>;
+	};
+};
+
+/*
+ * Indicator LEDs on the MT6360 current sinks (registers 0x380-0x384).
+ * Stock: an MT6360 "rgbled" node with four sinks, defaults "cc_mode" for
+ * ISINK1-3 (charger controlled), but CONFIG_MT6360_PMU_RGBLED is not set, so
+ * stock Android never touches them and /sys/class/leds has only lcd-backlight
+ * and vibrator.  The odm led@0..5 nodes are generic MTK placeholders
+ * (led_mode 0).  Whether any sink is wired to an LED on this board is
+ * UNKNOWN (misc-hw.md L-tests).
+ *
+ * ISINK1 is the MT6360 hardware charge indicator (RGBEN bit 3 CHRINDSEL = 0:
+ * lit by the charger while charging).  Registering it switches it to software
+ * control (leds-mt6360 sets CHRINDSEL), which would silently drop a working
+ * hardware charge light, so it stays disabled until the device shows what is
+ * wired there; when enabled, the "battery-charging-or-full" trigger from
+ * rp4pro-adc-battery reproduces the hardware behaviour.  ISINK2/ISINK3 are
+ * exposed as plain software LEDs, off at probe, 6 mA cap (24 mA max sink).
+ */
+&mt6360 {
+	led-controller {
+		compatible = "mediatek,mt6360-led";
+		#address-cells = <1>;
+		#size-cells = <0>;
+
+		led@0 {
+			reg = <0>;
+			color = <LED_COLOR_ID_RED>;
+			function = LED_FUNCTION_CHARGING;
+			led-max-microamp = <6000>;
+			linux,default-trigger = "battery-charging-or-full";
+			status = "disabled";
+		};
+
+		led@1 {
+			reg = <1>;
+			color = <LED_COLOR_ID_GREEN>;
+			function = LED_FUNCTION_INDICATOR;
+			led-max-microamp = <6000>;
+			default-state = "off";
+		};
+
+		led@2 {
+			reg = <2>;
+			color = <LED_COLOR_ID_BLUE>;
+			function = LED_FUNCTION_INDICATOR;
+			led-max-microamp = <6000>;
+			default-state = "off";
+		};
 	};
 };
