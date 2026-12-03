@@ -6,7 +6,10 @@
  */
 
 #include <dt-bindings/clock/mediatek,mt6893-clk.h>
+#include <linux/clk.h>
+#include <linux/clk-provider.h>
 #include <linux/mod_devicetable.h>
+#include <linux/moduleparam.h>
 #include <linux/platform_device.h>
 
 #include "clk-gate.h"
@@ -821,11 +824,91 @@ static const struct mtk_composite top_composites[] = {
 		 0x0334, 23, 0x338, 8, 24),
 };
 
+/*
+ * rp4pro (research/gpu-bringup.md s12): parent that mfg_sel is bypassed to
+ * while mfgpll relocks.  0 = clk26m (upstream default), 2 = univpll_d6
+ * (416 MHz, what the vendor gpufreq driver parks on: "clk_sub_parent",
+ * __mt_gpufreq_clock_switch), 3 = mainpll_d5_d2.  The notifier writes the
+ * mux register directly, so the clock core does not know the GPU runs
+ * from that parent: a non-26 MHz park parent is held prepared and enabled
+ * here for as long as it is selected.  Set it while the GPU is idle.
+ */
+static struct mtk_mux_nb *mt6893_mfg_mux_nb;
+static struct clk_hw *mt6893_mfg_mux_hw;
+static struct clk *mt6893_mfg_park_clk;
+static unsigned int mt6893_mfg_park_parent;
+static DEFINE_MUTEX(mt6893_mfg_park_lock);
+
+static int mt6893_mfg_park_apply(unsigned int idx)
+{
+	struct clk *clk = NULL, *old;
+	struct clk_hw *parent;
+	int ret;
+
+	if (idx == 1 || idx >= ARRAY_SIZE(mfg_parents))
+		return -EINVAL;
+
+	if (idx) {
+		parent = clk_hw_get_parent_by_index(mt6893_mfg_mux_hw, idx);
+		if (!parent)
+			return -ENODEV;
+		clk = clk_hw_get_clk(parent, "mfg-park");
+		if (IS_ERR(clk))
+			return PTR_ERR(clk);
+		ret = clk_prepare_enable(clk);
+		if (ret) {
+			clk_put(clk);
+			return ret;
+		}
+		pr_info("mt6893 mfg_sel: park parent %s (%lu Hz) for mfgpll relocks\n",
+			clk_hw_get_name(parent), clk_get_rate(clk));
+	} else {
+		pr_info("mt6893 mfg_sel: park parent clk26m for mfgpll relocks\n");
+	}
+
+	old = mt6893_mfg_park_clk;
+	mt6893_mfg_park_clk = clk;
+	WRITE_ONCE(mt6893_mfg_mux_nb->bypass_index, idx);
+	if (old) {
+		clk_disable_unprepare(old);
+		clk_put(old);
+	}
+	return 0;
+}
+
+static int mt6893_mfg_park_set(const char *val, const struct kernel_param *kp)
+{
+	unsigned int idx;
+	int ret;
+
+	ret = kstrtouint(val, 0, &idx);
+	if (ret)
+		return ret;
+	if (idx == 1 || idx >= ARRAY_SIZE(mfg_parents))
+		return -EINVAL;
+
+	mutex_lock(&mt6893_mfg_park_lock);
+	if (mt6893_mfg_mux_nb)
+		ret = mt6893_mfg_park_apply(idx);
+	if (!ret)
+		mt6893_mfg_park_parent = idx;
+	mutex_unlock(&mt6893_mfg_park_lock);
+	return ret;
+}
+
+static const struct kernel_param_ops mt6893_mfg_park_ops = {
+	.set = mt6893_mfg_park_set,
+	.get = param_get_uint,
+};
+module_param_cb(mfg_park_parent, &mt6893_mfg_park_ops,
+		&mt6893_mfg_park_parent, 0644);
+MODULE_PARM_DESC(mfg_park_parent, "mfg_sel parent during mfgpll relock: 0 clk26m (default), 2 univpll_d6 416 MHz (vendor), 3 mainpll_d5_d2");
+
 /* Register mux notifier for MFG mux */
 static int clk_mt6893_reg_mfg_mux_notifier(struct device *dev, struct clk *clk)
 {
 	struct mtk_mux_nb *mfg_mux_nb;
-	int i;
+	int i, ret;
 
 	mfg_mux_nb = devm_kzalloc(dev, sizeof(*mfg_mux_nb), GFP_KERNEL);
 	if (!mfg_mux_nb)
@@ -840,7 +923,18 @@ static int clk_mt6893_reg_mfg_mux_notifier(struct device *dev, struct clk *clk)
 	mfg_mux_nb->ops = top_mtk_muxes[i].ops;
 	mfg_mux_nb->bypass_index = 0; /* Bypass to 26M crystal */
 
-	return devm_mtk_clk_mux_notifier_register(dev, clk, mfg_mux_nb);
+	ret = devm_mtk_clk_mux_notifier_register(dev, clk, mfg_mux_nb);
+	if (ret)
+		return ret;
+
+	mutex_lock(&mt6893_mfg_park_lock);
+	mt6893_mfg_mux_hw = __clk_get_hw(clk);
+	mt6893_mfg_mux_nb = mfg_mux_nb;
+	/* A boot-time clk_mt6893_topckgen.mfg_park_parent=N; on failure 26M. */
+	if (mt6893_mfg_park_parent && mt6893_mfg_park_apply(mt6893_mfg_park_parent))
+		mt6893_mfg_park_parent = 0;
+	mutex_unlock(&mt6893_mfg_park_lock);
+	return 0;
 }
 
 static const struct mtk_clk_desc topck_desc = {
