@@ -8622,6 +8622,9 @@ void wlanCfgSetCountryCode(IN struct ADAPTER *prAdapter)
 
 		DBGLOG(INIT, TRACE, "u2CountryCode=0x%04x\n",
 		       prAdapter->rWifiVar.u2CountryCode);
+		pr_info("RP4-REG: wifi.cfg Country %c%c (%s)\n",
+			aucValue[0], aucValue[1], regd_is_single_sku_en() ?
+			"single SKU local DB" : "legacy domain table");
 
 		if (regd_is_single_sku_en()) {
 			rlmDomainOidSetCountry(prAdapter, aucValue, 2);
@@ -8636,6 +8639,9 @@ void wlanCfgSetCountryCode(IN struct ADAPTER *prAdapter)
 		 * current country domain
 		 */
 		wlanUpdateChannelTable(prAdapter->prGlueInfo);
+	} else {
+		pr_info("RP4-REG: no Country in wifi.cfg, u2CountryCode 0x%04x\n",
+			prAdapter->rWifiVar.u2CountryCode);
 	}
 }
 

@@ -6042,6 +6042,25 @@ mtk_reg_notify(IN struct wiphy *pWiphy,
 	}
 
 	/*
+	 * rp4pro: a request with alpha2 set comes from cfg80211 (the driver's
+	 * own requests are zeroed): reg_todo() and wiphy_register() call the
+	 * notifier with rtnl held, and mtk_apply_custom_regulatory() ->
+	 * wiphy_apply_custom_regulatory() takes rtnl itself on this kernel,
+	 * so any USER / COUNTRY_IE / cfg80211 DRIVER hint (iw reg set,
+	 * wpa_supplicant country=) would self-deadlock rtnl.  With the RP4
+	 * firmware (no single SKU) the driver's regulatory state is
+	 * u2CountryCode anyway.  Set the country with wifi.cfg "Country" or
+	 * /proc/net/wlan/country instead.
+	 */
+	if (pRequest->alpha2[0] &&
+	    pRequest->initiator != NL80211_REGDOM_SET_BY_CORE) {
+		pr_info("RP4-REG: ignoring cfg80211 hint %c%c (initiator %d); use wifi.cfg Country or /proc/net/wlan/country\n",
+			pRequest->alpha2[0], pRequest->alpha2[1],
+			pRequest->initiator);
+		return;
+	}
+
+	/*
 	 * Ignore the CORE's WW setting when using local data base of regulatory
 	 * rules
 	 */
