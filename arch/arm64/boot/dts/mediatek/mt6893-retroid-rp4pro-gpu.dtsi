@@ -19,20 +19,22 @@
  *
  * vsram_others stays fixed at 750 mV (every OPP here has vsram 750 mV);
  * vsram - vgpu = 0..150 mV, inside the vendor's -100..+300 mV window.
- * 7_vbuck1 range 600..750 mV: the 600 mV floor is the 350 MHz OPP (the
+ * 7_vbuck1 range 600..800 mV: the 600 mV floor is the 350 MHz OPP (the
  * preloader's clock), so the rail is never below it when panfrost enables
- * it; the 750 mV ceiling is the 836 MHz OPP, so nothing can push higher.
- * Both rails are GPU-only here.
+ * it.  The OPPs stop at 750 mV (836 MHz); the 800 mV ceiling (image 20) is
+ * the stock MT6893 886 MHz signoff and only lets panfrost.vgpu_boost_uv
+ * add margin, with vsram_others following vgpu above 750 mV (vendor rule
+ * vsram = max(750 mV, vgpu)).  Both rails are GPU-only here.
  */
 
 &mt6315_7_vbuck1 {
 	regulator-min-microvolt = <600000>;
-	regulator-max-microvolt = <750000>;
+	regulator-max-microvolt = <800000>;
 };
 
 &mt_pmic_vsram_others_ldo_reg {
 	regulator-min-microvolt = <750000>;
-	regulator-max-microvolt = <750000>;
+	regulator-max-microvolt = <800000>;
 };
 
 / {
