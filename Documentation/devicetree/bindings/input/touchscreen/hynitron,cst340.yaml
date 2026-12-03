@@ -1,0 +1,64 @@
+# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
+%YAML 1.2
+---
+$id: http://devicetree.org/schemas/input/touchscreen/hynitron,cst340.yaml#
+$schema: http://devicetree.org/meta-schemas/core.yaml#
+
+title: Hynitron CST3xx series capacitive touchscreen controller
+
+maintainers:
+  - Chris Morgan <macromorgan@hotmail.com>
+
+description:
+  Hynitron CST3xx mutual-capacitance touch controllers on I2C. The touch
+  report format (register 0xd000, 0xab check bytes) is shared by the
+  CST3xx family.
+
+allOf:
+  - $ref: touchscreen.yaml#
+
+properties:
+  compatible:
+    const: hynitron,cst340
+
+  reg:
+    maxItems: 1
+
+  interrupts:
+    maxItems: 1
+
+  reset-gpios:
+    maxItems: 1
+
+  vdd-supply:
+    description: Analog/core supply of the controller.
+
+  wakeup-source: true
+
+required:
+  - compatible
+  - reg
+  - interrupts
+
+unevaluatedProperties: false
+
+examples:
+  - |
+    #include <dt-bindings/gpio/gpio.h>
+    #include <dt-bindings/interrupt-controller/irq.h>
+
+    i2c {
+        #address-cells = <1>;
+        #size-cells = <0>;
+
+        touchscreen@1a {
+            compatible = "hynitron,cst340";
+            reg = <0x1a>;
+            interrupt-parent = <&gpio4>;
+            interrupts = <9 IRQ_TYPE_EDGE_FALLING>;
+            reset-gpios = <&gpio4 6 GPIO_ACTIVE_LOW>;
+            vdd-supply = <&vcc_tp>;
+            touchscreen-size-x = <640>;
+            touchscreen-size-y = <480>;
+        };
+    };

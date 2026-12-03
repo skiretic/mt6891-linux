@@ -20,8 +20,6 @@ properties:
       - himax,hx83100a
       # Himax hx83112b touchscreen controller
       - himax,hx83112b
-      # Hynitron cstxxx series touchscreen controller
-      - hynitron,cst340
       # Ilitek I2C Touchscreen Controller
       - ilitek,ili2130
       - ilitek,ili2131
