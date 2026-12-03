@@ -100,12 +100,18 @@ static bool invert_y = true;
 module_param(invert_y, bool, 0444);
 MODULE_PARM_DESC(invert_y, "Invert stick Y axes (vendor driver negates them)");
 
-/* Button bitmap, bit 15 first; codes follow the vendor driver's table. */
+/*
+ * Button bitmap, bit 15 first.  The bit names are the printed labels; the
+ * face buttons are in Nintendo layout (A right, B bottom, X top, Y left), and
+ * the codes are positional per the Linux gamepad spec
+ * (Documentation/input/gamepad.rst): B -> SOUTH, A -> EAST, Y -> WEST,
+ * X -> NORTH.  (The vendor table mapped B -> EAST, A -> SOUTH.)
+ */
 static const unsigned int rpg_buttons[16] = {
-	BTN_EAST,	/* 15  B */
-	BTN_SOUTH,	/* 14  A */
-	BTN_WEST,	/* 13  Y */
-	BTN_NORTH,	/* 12  X */
+	BTN_SOUTH,	/* 15  B (bottom) */
+	BTN_EAST,	/* 14  A (right) */
+	BTN_WEST,	/* 13  Y (left) */
+	BTN_NORTH,	/* 12  X (top) */
 	BTN_DPAD_RIGHT,	/* 11 */
 	BTN_DPAD_LEFT,	/* 10 */
 	BTN_DPAD_DOWN,	/*  9 */
