@@ -405,6 +405,9 @@ static struct dma_fence *panfrost_job_run(struct drm_sched_job *sched_job)
 	if (job->ctx->destroyed)
 		return ERR_PTR(-ECANCELED);
 
+	if (unlikely(READ_ONCE(pfdev->wedged)))
+		return ERR_PTR(-EIO);
+
 	if (unlikely(job->base.s_fence->finished.error))
 		return NULL;
 

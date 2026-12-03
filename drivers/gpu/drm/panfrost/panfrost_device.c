@@ -21,6 +21,7 @@
 #include "panfrost_job.h"
 #include "panfrost_mmu.h"
 #include "panfrost_perfcnt.h"
+#include "panfrost_regs.h"
 
 static int panfrost_reset_init(struct panfrost_device *pfdev)
 {
@@ -466,6 +467,48 @@ static int chopin_gpu_rails_on(struct device *dev)
  * "mediatek,mt6893-mfgcfg".  The "bus" clock (the g3d_config gate) is
  * already enabled by panfrost_clk_init() when this runs.
  */
+static void __iomem *chopin_mfg;
+
+/*
+ * rp4pro diagnostics: one snapshot of the GPU, MMU and MFG wrapper state when
+ * resets stop working.  All reads; the GPU block is powered (MTCMOS held on).
+ */
+void panfrost_device_dump_wedge_state(struct panfrost_device *pfdev,
+				      const char *why)
+{
+	struct device *dev = pfdev->base.dev;
+	u32 as_present = pfdev->features.as_present;
+	int i;
+
+	dev_err(dev, "wedge state (%s): gpu_status=0x%x gpu_rawstat=0x%x gpu_fault=0x%x l2_ready=0x%x l2_trans=0x%x shader_ready=0x%x shader_trans=0x%x tiler_ready=0x%x mmu_rawstat=0x%x job_rawstat=0x%x js_state=0x%x\n",
+		why, gpu_read(pfdev, GPU_STATUS), gpu_read(pfdev, GPU_INT_RAWSTAT),
+		gpu_read(pfdev, GPU_FAULT_STATUS),
+		gpu_read(pfdev, L2_READY_LO), gpu_read(pfdev, L2_PWRTRANS_LO),
+		gpu_read(pfdev, SHADER_READY_LO), gpu_read(pfdev, SHADER_PWRTRANS_LO),
+		gpu_read(pfdev, TILER_READY_LO), gpu_read(pfdev, MMU_INT_RAWSTAT),
+		gpu_read(pfdev, JOB_INT_RAWSTAT), gpu_read(pfdev, JOB_INT_JS_STATE));
+	for (i = 0; i < 8; i++) {
+		if (!(as_present & BIT(i)))
+			continue;
+		dev_err(dev, "wedge state: AS%d status=0x%x faultstatus=0x%x faultaddr=0x%08x%08x transcfg=0x%x\n",
+			i, gpu_read(pfdev, AS_STATUS(i)), gpu_read(pfdev, AS_FAULTSTATUS(i)),
+			gpu_read(pfdev, AS_FAULTADDRESS_HI(i)),
+			gpu_read(pfdev, AS_FAULTADDRESS_LO(i)),
+			gpu_read(pfdev, AS_TRANSCFG_LO(i)));
+	}
+	for (i = 0; i < 3; i++)
+		dev_err(dev, "wedge state: JS%d status=0x%x head=0x%x command=0x%x\n", i,
+			gpu_read(pfdev, JS_STATUS(i)), gpu_read(pfdev, JS_HEAD_LO(i)),
+			gpu_read(pfdev, JS_COMMAND(i)));
+	if (chopin_mfg)
+		dev_err(dev, "wedge state: MFG cg_con=0x%x async_con=0x%x async_con1=0x%x async_con3=0x%x global_con=0x%x qchannel_con=0x%x\n",
+			readl(chopin_mfg + 0x0000), readl(chopin_mfg + 0x0020),
+			readl(chopin_mfg + 0x0024), readl(chopin_mfg + 0x002c),
+			readl(chopin_mfg + 0x00b0), readl(chopin_mfg + 0x00b4));
+	if (pfdev->clock)
+		dev_err(dev, "wedge state: core clk %lu Hz\n", clk_get_rate(pfdev->clock));
+}
+
 static void chopin_mfg_axi_config(struct device *dev)
 {
 	struct device_node *np;
@@ -489,6 +532,7 @@ static void chopin_mfg_axi_config(struct device *dev)
 		dev_warn(dev, "chopin: cannot map MFG config\n");
 		return;
 	}
+	chopin_mfg = mfg;
 
 	/* MFG_ASYNC_CON: MEM0/1 master+slave clock gating. */
 	val = readl(mfg + 0x0020);
