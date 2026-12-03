@@ -23,7 +23,9 @@
 
 /dts-v1/;
 
+#include <dt-bindings/clock/mediatek,mt6893-clk.h>
 #include <dt-bindings/gpio/gpio.h>
+#include <dt-bindings/interrupt-controller/irq.h>
 #include <dt-bindings/phy/phy.h>
 #include "mt6893.dtsi"
 
@@ -333,6 +335,138 @@
 	/delete-property/ extcon;
 };
 
+/* ------------------------------------------------------------ reboot mode */
+
+/*
+ * "reboot bootloader" / "reboot recovery": the stock tree describes exactly
+ * this under its watchdog node (live.dts:7901-7918: syscon-reboot-mode, RGU
+ * offset 0x24, mask 0xf, bootloader 3, recovery 2 ...), and stock
+ * "adb reboot bootloader" reaches LK fastboot (expdb "[FASTBOOT] reboot to
+ * boot loader").  The RGU keeps this nonrst register across the reset; the
+ * preloader/LK read it to pick the boot mode.
+ */
+&toprgu {
+	compatible = "mediatek,mt6589-wdt", "mediatek,toprgu", "syscon", "simple-mfd";
+
+	reboot-mode {
+		compatible = "syscon-reboot-mode";
+		offset = <0x24>;
+		mask = <0x0f>;
+		mode-charger = <0x01>;
+		mode-recovery = <0x02>;
+		mode-bootloader = <0x03>;
+		mode-dm-verity-dev-corrupt = <0x04>;
+		mode-kpoc = <0x05>;
+		mode-ddr-reserve = <0x06>;
+		mode-meta = <0x07>;
+		mode-rpmbpk = <0x08>;
+	};
+};
+
+/* --------------------------------------------------------------- microSD */
+
+/*
+ * MT6360 on i2c5 @0x34 (stock live.dts mt6360 nodes; IRQ GPIO24 falling as on
+ * chopin).  Only its LDO regulators are used: LDO5 "VMCH" = vmmc (stock
+ * phandle 0x7a, 2.7-3.6 V), LDO3 "VMC" = vqmmc (0x7b, 1.2-3.6 V).  The
+ * charger, TCPC, ADC and LED cell drivers are off in rp4pro_defconfig so the
+ * MFD only touches the regulator block.  Bus at 400 kHz open-drain (stock and
+ * chopin run 3.4 MHz push-pull; conservative first).
+ */
+&i2c5 {
+	status = "okay";
+	clock-frequency = <400000>;
+	/delete-property/ mediatek,use-push-pull;
+
+	mt6360: pmic@34 {
+		compatible = "mediatek,mt6360";
+		reg = <0x34>;
+		interrupt-parent = <&pio>;
+		interrupts = <24 IRQ_TYPE_EDGE_FALLING>;
+		interrupt-names = "IRQB";
+		interrupt-controller;
+		#interrupt-cells = <1>;
+
+		regulator {
+			compatible = "mediatek,mt6360-regulator";
+
+			mt6360_ldo3: ldo3 {
+				regulator-name = "vmc";
+				regulator-min-microvolt = <1800000>;
+				regulator-max-microvolt = <3300000>;
+			};
+			mt6360_ldo5: ldo5 {
+				regulator-name = "vmch";
+				regulator-min-microvolt = <2700000>;
+				regulator-max-microvolt = <3600000>;
+			};
+		};
+	};
+};
+
+/*
+ * mmc1 = microSD (stock live.dts:8092-8114, "mediatek,mt6779-mmc", 4-bit,
+ * cd GPIO23 active-low, top block at 0x11e10000).  Mainline: the mt8183
+ * compatible is the one that uses the top base (MT8192, same generation, does
+ * the same).  Clocks as stock (source = msdc30_1_sel, hclk = infra_ao msdc1,
+ * source_cg = infra_ao msdc1_src; the stock ids match this header).  Pins:
+ * stock mmc1_pins_default (GPIO51 clk, GPIO52-56 cmd/dat, mode 1).  First run
+ * is high-speed only (no UHS): the card is read-only for now, and UHS tuning
+ * on this SoC is untested in mainline.
+ */
+&pio {
+	mmc1_pins_default: mmc1-default {
+		pins-cmd-dat {
+			pinmux = <0x3401>, <0x3501>, <0x3601>, <0x3701>, <0x3801>;
+			input-enable;
+			bias-pull-up;
+			drive-strength = <4>;
+		};
+		pins-clk {
+			pinmux = <0x3301>;
+			bias-pull-down;
+			drive-strength = <4>;
+		};
+	};
+};
+
+&msdc1 {
+	compatible = "mediatek,mt8183-mmc";
+	reg = <0x0 0x11240000 0x0 0x1000>, <0x0 0x11e10000 0x0 0x1000>;
+	interrupts = <0x00 0x67 0x04>;
+	clocks = <&topckgen CLK_TOP_MSDC30_1_SEL>,
+		 <&infracfg_ao CLK_INFRA_AO_MSDC1>,
+		 <&infracfg_ao CLK_INFRA_AO_MSDC1_SRC>;
+	clock-names = "source", "hclk", "source_cg";
+	pinctrl-names = "default", "state_uhs";
+	pinctrl-0 = <&mmc1_pins_default>;
+	pinctrl-1 = <&mmc1_pins_default>;
+	bus-width = <4>;
+	max-frequency = <50000000>;
+	cap-sd-highspeed;
+	/delete-property/ sd-uhs-sdr12;
+	/delete-property/ sd-uhs-sdr25;
+	/delete-property/ sd-uhs-sdr50;
+	/delete-property/ sd-uhs-sdr104;
+	/delete-property/ sd-uhs-ddr50;
+	no-mmc;
+	no-sdio;
+	cd-gpios = <&pio 23 GPIO_ACTIVE_LOW>;
+	vmmc-supply = <&mt6360_ldo5>;
+	vqmmc-supply = <&mt6360_ldo3>;
+	/* vendor-only properties of the dtsi node */
+	/delete-property/ index;
+	/delete-property/ clk_src;
+	/delete-property/ pinctl;
+	/delete-property/ pinctl_sdr104;
+	/delete-property/ pinctl_sdr50;
+	/delete-property/ pinctl_ddr50;
+	/delete-property/ register_setting;
+	/delete-property/ host_function;
+	/delete-property/ cd_level;
+	status = "okay";
+};
+
 /* ------------------------------------------------------ disabled for now */
 
 /* storage: not needed for an initramfs boot; RP4 UFS vcc wiring differs */
@@ -342,12 +476,6 @@
 };
 
 &mmc0 {
-	status = "disabled";
-	/delete-property/ vmmc-supply;
-	/delete-property/ vqmmc-supply;
-};
-
-&msdc1 {
 	status = "disabled";
 	/delete-property/ vmmc-supply;
 	/delete-property/ vqmmc-supply;
