@@ -129,6 +129,58 @@ static int panfrost_read_speedbin(struct device *dev)
  * The OPP core sets the voltages before the clock when scaling up and after
  * it when scaling down.
  */
+/*
+ * rp4pro: log the first dvfs_log real GPU clock changes (time-stamps the
+ * 350 -> 836 MHz ramp against the first fault in the live log).  0 = off.
+ */
+static int panfrost_dvfs_log = 200;
+module_param_named(dvfs_log, panfrost_dvfs_log, int, 0644);
+MODULE_PARM_DESC(dvfs_log, "Log this many more GPU clock changes (diagnostic)");
+
+/*
+ * rp4pro image 20 (research/gpu-bringup.md s12, H12d): extra VGPU margin.
+ * The DT table is the stock signoff voltage (the stock kernel runs it minus
+ * the aging margin, then PTPOD/EEM moves it per unit and temperature; none
+ * of that runs here).  vgpu_boost_uv (0..50000, 6.25 mV steps) is added to
+ * every OPP at or above vgpu_boost_min_mhz, capped by the rail constraint
+ * (800 mV in the image 20 DT = the stock MT6893 886 MHz signoff); VSRAM
+ * then follows the vendor rule vsram = max(table vsram, vgpu).  Takes
+ * effect at the next OPP change.
+ */
+static unsigned int panfrost_vgpu_boost_uv;
+module_param_named(vgpu_boost_uv, panfrost_vgpu_boost_uv, uint, 0644);
+MODULE_PARM_DESC(vgpu_boost_uv, "MT6893: add this many uV (max 50000, 6250 steps) to VGPU at OPPs >= vgpu_boost_min_mhz (default 0)");
+static unsigned int panfrost_vgpu_boost_min_mhz;
+module_param_named(vgpu_boost_min_mhz, panfrost_vgpu_boost_min_mhz, uint, 0644);
+MODULE_PARM_DESC(vgpu_boost_min_mhz, "MT6893: lowest OPP (MHz) that gets vgpu_boost_uv (default 0 = all)");
+
+static void mt6893_boost(struct device *dev, struct regulator **regs,
+			 unsigned long freq, struct dev_pm_opp_supply *new)
+{
+	unsigned int boost = min(READ_ONCE(panfrost_vgpu_boost_uv), 50000U);
+	unsigned long v;
+
+	boost -= boost % 6250;
+	if (!boost ||
+	    freq < (unsigned long)READ_ONCE(panfrost_vgpu_boost_min_mhz) * 1000000UL)
+		return;
+
+	v = new[0].u_volt + boost;
+	if (!regulator_is_supported_voltage(regs[0], v, v)) {
+		dev_warn_once(dev, "vgpu_boost_uv: %lu uV outside the VGPU constraints, not boosted\n", v);
+		return;
+	}
+	new[0].u_volt = new[0].u_volt_min = new[0].u_volt_max = v;
+	if (v > new[1].u_volt) {
+		if (!regulator_is_supported_voltage(regs[1], v, v)) {
+			dev_warn_once(dev, "vgpu_boost_uv: vsram %lu uV outside the VSRAM constraints, not boosted\n", v);
+			new[0].u_volt = new[0].u_volt_min = new[0].u_volt_max = v - boost;
+			return;
+		}
+		new[1].u_volt = new[1].u_volt_min = new[1].u_volt_max = v;
+	}
+}
+
 static void mt6893_settle(int old_uv, int new_uv)
 {
 	int delta = abs(new_uv - old_uv);
@@ -169,6 +221,7 @@ static int mt6893_opp_config_regulators(struct device *dev,
 	ret = dev_pm_opp_get_supplies(new_opp, new);
 	if (ret)
 		return ret;
+	mt6893_boost(dev, regs, dev_pm_opp_get_freq(new_opp), new);
 
 	if ((int)new[1].u_volt - (int)new[0].u_volt < -100000 ||
 	    (int)new[1].u_volt - (int)new[0].u_volt > 300000) {
@@ -199,6 +252,15 @@ static int mt6893_opp_config_regulators(struct device *dev,
 		return ret;
 	}
 
+	/* Read back from the PMICs (MT6315 regmap is uncached). */
+	if (pfdevfreq->mt6893_regs_enabled && READ_ONCE(panfrost_dvfs_log) > 0) {
+		WRITE_ONCE(panfrost_dvfs_log, READ_ONCE(panfrost_dvfs_log) - 1);
+		dev_info(dev, "dvfs volt for %lu MHz: vgpu %d -> %d uV, vsram %d -> %d uV\n",
+			 dev_pm_opp_get_freq(new_opp) / 1000000, vgpu_old,
+			 regulator_get_voltage(regs[0]), vsram_old,
+			 regulator_get_voltage(regs[1]));
+	}
+
 	/*
 	 * mt6893_gpu_dt_rails_on() already holds both rails on.  Enable the
 	 * OPP core's handles too (VGPU first), so its put at remove is
@@ -221,14 +283,6 @@ static int mt6893_opp_config_regulators(struct device *dev,
 
 	return 0;
 }
-
-/*
- * rp4pro: log the first dvfs_log real GPU clock changes (time-stamps the
- * 350 -> 836 MHz ramp against the first fault in the live log).  0 = off.
- */
-static int panfrost_dvfs_log = 200;
-module_param_named(dvfs_log, panfrost_dvfs_log, int, 0644);
-MODULE_PARM_DESC(dvfs_log, "Log this many more GPU clock changes (diagnostic)");
 
 static int mt6893_opp_config_clks(struct device *dev,
 				  struct opp_table *opp_table,
