@@ -1,0 +1,32 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/*
+ * Retroid Pocket 4 Pro CPU DVFS through the MCUPM firmware
+ * (drivers/cpufreq/mediatek-cpufreq-mcupm.c, research/cpufreq-fan.md).
+ *
+ * Stock fw 167: dvfsp@0011bc00 "mediatek,mt6885-dvfsp" (CSRAM, 0x1400) and
+ * mcupm@10300000 mailbox 1 (slots 0x1031fd80, doorbell/status registers at
+ * 0x10300074/078/150/154) (device-snapshot/live.dts:9137, 4295).  CPU level 0
+ * (stock dmesg: "efuse_val = 0x10", level 0) -> table FY_26G26G.
+ * The driver only reads the PMICs (MT6315 over SPMI, MT6359 over PWRAP) and
+ * stays read-only unless booted with mediatek_cpufreq_mcupm.mode=1.
+ */
+
+/ {
+	cpufreq_mcupm: cpufreq@11bc00 {
+		compatible = "mediatek,mt6893-cpufreq-mcupm";
+		reg = <0x0 0x0011bc00 0x0 0x1400>,
+		      <0x0 0x1031fd80 0x0 0xa0>,
+		      <0x0 0x10300000 0x0 0x200>;
+		reg-names = "csram", "mbox", "mbox-regs";
+		mediatek,spmi-pmic = <&mt6315_7>;
+		mediatek,pwrap-pmic = <&main_pmic>;
+		mediatek,cpu-level = <0>;
+	};
+};
+
+/*
+ * cpufreq cooling maps (cpu7 on the cpu-big passive trips, 90 C passive trip
+ * with cpu0 on the little zones) are left out of this tree: the cooling
+ * devices only register with mode=1.  They stay on branch rp4pro-cpufreq
+ * (45c5783eb) for the DVFS stage.
+ */
