@@ -2470,7 +2470,13 @@ static int cmdq_probe(struct platform_device *pdev)
 #if IS_ENABLED(CONFIG_MTK_CMDQ_MBOX_EXT)
 	cmdq_util_controller->track_ctrl(cmdq, cmdq->base_pa, false);
 #endif
-	cmdq->prebuilt_clt = cmdq_mbox_create(&pdev->dev, 0);
+	/*
+	 * The prebuilt client is a channel of this controller listed in its own
+	 * node.  Without "mboxes" (the mt6893 dtsi gce nodes have none) the
+	 * request can only fail, and cmdq_mbox_create() dump_stack()s on that.
+	 */
+	if (of_property_present(dev->of_node, "mboxes"))
+		cmdq->prebuilt_clt = cmdq_mbox_create(&pdev->dev, 0);
 
 	if (!of_parse_phandle_with_args(
 		dev->of_node, "iommus", "#iommu-cells", 0, &args)) {
