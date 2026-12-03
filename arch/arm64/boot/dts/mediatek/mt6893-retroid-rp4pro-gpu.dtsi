@@ -1,32 +1,100 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
- * Retroid Pocket 4 Pro, GPU bring-up stage 2 (research/gpu-bringup.md part 2):
- * overrides for the Mali-G77 MC9 (included by the -gpu and -drm-gpu trees), for
- * panfrost (built as a module,
- * so the GPU rails and MTCMOS islands are only switched on at modprobe).
+ * Retroid Pocket 4 Pro, Mali-G77 MC9 overrides (included by the -gpu and
+ * -drm-gpu trees), for panfrost (built as a module, so the GPU rails and
+ * MTCMOS islands are only switched on at modprobe).
  *
- * Fixed 350 MHz: no operating-points-v2, so panfrost registers no devfreq and
- * the GPU runs on the mfgpll rate the preloader programmed (stock "Preloader
- * init freq is 349900").  Stock gpufreq OPP 40 of efuse segment 1 (this
- * unit) is 350 MHz at vgpu 550 mV / vsram 750 mV.  This tree uses 600 mV
- * (the doc's R6 fallback, seg-2 value, still below the 800 mV max): stock
- * adds PTPOD/aging margin at runtime that a fixed table does not, and a GPU
- * hang here needs hands to recover.  vsram - vgpu = 150 mV, inside the
- * vendor's -100..+300 mV window.
+ * GPU DVFS (research/gpu-bringup.md, "DVFS"): 11 steps of the stock gpufreq
+ * table, 350..836 MHz, simple_ondemand.  Voltages = the stock signoff table
+ * (fw 167 kernel, 41 x {kHz, vgpu, vsram, postdiv, aging}); where the two
+ * stock tables differ (<= 654 MHz) the higher, "segment 2", value is used,
+ * because which table this unit gets (efuse FAB_INFO4) was never logged.
+ * Stock runs table - aging margin (6.25/12.5/18.75 mV) and then lets
+ * PTPOD/EEM move it; this table keeps the signoff values, i.e. it sits
+ * 6.25..18.75 mV above what stock asks before PTPOD (no PTPOD here).
  *
- * min == max makes the regulator core program the voltages when the
- * regulators register at boot (owner accepted); enabling happens in
- * panfrost's probe (mt6893_gpu_dt_rails_on).  Both rails are GPU-only here.
+ * Top = 836 MHz: this unit is the MT6891 SKU (efuse 0x10, "segment_id: 1"),
+ * and the stock kernel caps that SKU at OPP 8 = 836 MHz
+ * (g_segment_max_opp_idx = 8).  848..886 MHz is the MT6893 SKU's range.
+ *
+ * vsram_others stays fixed at 750 mV (every OPP here has vsram 750 mV);
+ * vsram - vgpu = 0..150 mV, inside the vendor's -100..+300 mV window.
+ * 7_vbuck1 range 600..750 mV: the 600 mV floor is the 350 MHz OPP (the
+ * preloader's clock), so the rail is never below it when panfrost enables
+ * it; the 750 mV ceiling is the 836 MHz OPP, so nothing can push higher.
+ * Both rails are GPU-only here.
  */
 
 &mt6315_7_vbuck1 {
 	regulator-min-microvolt = <600000>;
-	regulator-max-microvolt = <600000>;
+	regulator-max-microvolt = <750000>;
 };
 
 &mt_pmic_vsram_others_ldo_reg {
 	regulator-min-microvolt = <750000>;
 	regulator-max-microvolt = <750000>;
+};
+
+/ {
+	gpu_opp_table: opp-table-gpu {
+		compatible = "operating-points-v2";
+
+		/* stock idx 40, postdiv 8 */
+		opp-350000000 {
+			opp-hz = /bits/ 64 <350000000>;
+			opp-microvolt = <600000>, <750000>;
+		};
+		/* idx 38, postdiv 4 from here */
+		opp-390000000 {
+			opp-hz = /bits/ 64 <390000000>;
+			opp-microvolt = <606250>, <750000>;
+		};
+		/* idx 35 */
+		opp-451000000 {
+			opp-hz = /bits/ 64 <451000000>;
+			opp-microvolt = <618750>, <750000>;
+		};
+		/* idx 33, stock Normal / screen-off floor */
+		opp-492000000 {
+			opp-hz = /bits/ 64 <492000000>;
+			opp-microvolt = <625000>, <750000>;
+		};
+		/* idx 30 */
+		opp-553000000 {
+			opp-hz = /bits/ 64 <553000000>;
+			opp-microvolt = <631250>, <750000>;
+		};
+		/* idx 27 */
+		opp-614000000 {
+			opp-hz = /bits/ 64 <614000000>;
+			opp-microvolt = <643750>, <750000>;
+		};
+		/* idx 24, stock Performance floor, signoff */
+		opp-675000000 {
+			opp-hz = /bits/ 64 <675000000>;
+			opp-microvolt = <650000>, <750000>;
+		};
+		/* idx 20 */
+		opp-715000000 {
+			opp-hz = /bits/ 64 <715000000>;
+			opp-microvolt = <675000>, <750000>;
+		};
+		/* idx 16 */
+		opp-755000000 {
+			opp-hz = /bits/ 64 <755000000>;
+			opp-microvolt = <700000>, <750000>;
+		};
+		/* idx 12 */
+		opp-795000000 {
+			opp-hz = /bits/ 64 <795000000>;
+			opp-microvolt = <725000>, <750000>;
+		};
+		/* idx 8, signoff, stock maximum for the MT6891 SKU */
+		opp-836000000 {
+			opp-hz = /bits/ 64 <836000000>;
+			opp-microvolt = <750000>, <750000>;
+		};
+	};
 };
 
 /*
@@ -37,5 +105,133 @@
 &mali {
 	mali-supply = <&mt6315_7_vbuck1>;
 	sram-supply = <&mt_pmic_vsram_others_ldo_reg>;
+	operating-points-v2 = <&gpu_opp_table>;
+	#cooling-cells = <2>;
 	status = "okay";
+};
+
+/*
+ * GPU LVTS zones (empty in mt6893.dtsi): passive at 85 C (devfreq cooling,
+ * step_wise walks the GPU down one OPP per 250 ms poll), hot 95 C, critical
+ * 110 C (orderly poweroff, as the CPU zones), and the fan on the same
+ * 50/60/70 C active trips as the big-core zones, so GPU-only load spins it.
+ */
+&{/thermal-zones/gpu0-thermal/trips} {
+	gpu0_fan_low: trip-fan-low {
+		temperature = <50000>;
+		hysteresis = <5000>;
+		type = "active";
+	};
+
+	gpu0_fan_mid: trip-fan-mid {
+		temperature = <60000>;
+		hysteresis = <5000>;
+		type = "active";
+	};
+
+	gpu0_fan_full: trip-fan-full {
+		temperature = <70000>;
+		hysteresis = <5000>;
+		type = "active";
+	};
+
+	gpu0_alert: trip-alert {
+		temperature = <85000>;
+		hysteresis = <5000>;
+		type = "passive";
+	};
+
+	gpu0_hot: trip-hot {
+		temperature = <95000>;
+		hysteresis = <5000>;
+		type = "hot";
+	};
+
+	gpu0_crit: trip-critical {
+		temperature = <110000>;
+		hysteresis = <0>;
+		type = "critical";
+	};
+};
+
+&{/thermal-zones/gpu0-thermal/cooling-maps} {
+	map-gpu {
+		trip = <&gpu0_alert>;
+		cooling-device = <&mali THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+	};
+
+	map-fan-low {
+		trip = <&gpu0_fan_low>;
+		cooling-device = <&fan 1 1>;
+	};
+
+	map-fan-mid {
+		trip = <&gpu0_fan_mid>;
+		cooling-device = <&fan 2 2>;
+	};
+
+	map-fan-full {
+		trip = <&gpu0_fan_full>;
+		cooling-device = <&fan 3 3>;
+	};
+};
+
+&{/thermal-zones/gpu1-thermal/trips} {
+	gpu1_fan_low: trip-fan-low {
+		temperature = <50000>;
+		hysteresis = <5000>;
+		type = "active";
+	};
+
+	gpu1_fan_mid: trip-fan-mid {
+		temperature = <60000>;
+		hysteresis = <5000>;
+		type = "active";
+	};
+
+	gpu1_fan_full: trip-fan-full {
+		temperature = <70000>;
+		hysteresis = <5000>;
+		type = "active";
+	};
+
+	gpu1_alert: trip-alert {
+		temperature = <85000>;
+		hysteresis = <5000>;
+		type = "passive";
+	};
+
+	gpu1_hot: trip-hot {
+		temperature = <95000>;
+		hysteresis = <5000>;
+		type = "hot";
+	};
+
+	gpu1_crit: trip-critical {
+		temperature = <110000>;
+		hysteresis = <0>;
+		type = "critical";
+	};
+};
+
+&{/thermal-zones/gpu1-thermal/cooling-maps} {
+	map-gpu {
+		trip = <&gpu1_alert>;
+		cooling-device = <&mali THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+	};
+
+	map-fan-low {
+		trip = <&gpu1_fan_low>;
+		cooling-device = <&fan 1 1>;
+	};
+
+	map-fan-mid {
+		trip = <&gpu1_fan_mid>;
+		cooling-device = <&fan 2 2>;
+	};
+
+	map-fan-full {
+		trip = <&gpu1_fan_full>;
+		cooling-device = <&fan 3 3>;
+	};
 };
