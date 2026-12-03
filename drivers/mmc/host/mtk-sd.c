@@ -2979,7 +2979,7 @@ static int msdc_of_clock_parse(struct platform_device *pdev,
 	return 0;
 }
 
-static int msdc_drv_probe(struct platform_device *pdev)
+static int __msdc_drv_probe(struct platform_device *pdev)
 {
 	struct mmc_host *mmc;
 	struct msdc_host *host;
@@ -3202,6 +3202,17 @@ release_mem:
 				  MAX_BD_NUM * sizeof(struct mt_bdma_desc),
 				  host->dma.bd, host->dma.bd_addr);
 	return ret;
+}
+
+/* RP4 Pro bring-up: report every probe failure, including the silent early returns. */
+static int msdc_drv_probe(struct platform_device *pdev)
+{
+	int ret = __msdc_drv_probe(pdev);
+
+	if (ret)
+		return dev_err_probe(&pdev->dev, ret, "msdc probe failed\n");
+	dev_info(&pdev->dev, "msdc probed\n");
+	return 0;
 }
 
 static void msdc_drv_remove(struct platform_device *pdev)
