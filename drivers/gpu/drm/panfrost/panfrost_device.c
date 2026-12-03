@@ -793,11 +793,55 @@ bool panfrost_exception_needs_reset(const struct panfrost_device *pfdev,
 	return false;
 }
 
+/*
+ * GPU2017-1336 (Arm erratum 1485982, listed by the vendor kbase r32p1 for
+ * this G77 r0p1): L2 power transitions are unsafe at the normal GPU clock.
+ * kbase either keeps the L2 on while the GPU is powered (WA1, the stock
+ * build) or slows the GPU clock around L2 transitions (WA3).  panfrost
+ * powers the L2 down on every runtime suspend and up on every resume and
+ * reset, so do WA3: park the core clock on the 26 MHz parent around them.
+ * panfrost.l2_slow_pwr=0 (0644) turns it off for comparison.
+ */
+static bool panfrost_l2_slow_pwr = true;
+module_param_named(l2_slow_pwr, panfrost_l2_slow_pwr, bool, 0644);
+MODULE_PARM_DESC(l2_slow_pwr, "MT6893: park the GPU clock on 26 MHz around L2 power transitions (GPU2017-1336 workaround)");
+
+static bool chopin_l2_slow_begin(struct panfrost_device *pfdev)
+{
+	struct devfreq *df = pfdev->pfdevfreq.devfreq;
+
+	if (!READ_ONCE(panfrost_l2_slow_pwr) || !panfrost_mt6893_can_set_rate(pfdev))
+		return false;
+	if (df)
+		mutex_lock(&df->lock);
+	if (clk_set_parent(pfdev->clock, chopin_core_slow)) {
+		if (df)
+			mutex_unlock(&df->lock);
+		return false;
+	}
+	return true;
+}
+
+static void chopin_l2_slow_end(struct panfrost_device *pfdev, bool parked)
+{
+	struct devfreq *df = pfdev->pfdevfreq.devfreq;
+
+	if (!parked)
+		return;
+	if (clk_set_parent(pfdev->clock, chopin_core_pll))
+		dev_err(pfdev->base.dev, "chopin: cannot return the core clock to mfgpll\n");
+	if (df)
+		mutex_unlock(&df->lock);
+}
+
 void panfrost_device_reset(struct panfrost_device *pfdev, bool enable_job_int)
 {
+	bool parked = chopin_l2_slow_begin(pfdev);
+
 	panfrost_gpu_soft_reset(pfdev);
 
 	panfrost_gpu_power_on(pfdev);
+	chopin_l2_slow_end(pfdev, parked);
 	panfrost_mmu_reset(pfdev);
 
 	panfrost_jm_reset_interrupts(pfdev);
@@ -856,7 +900,12 @@ static int panfrost_device_runtime_suspend(struct device *dev)
 	panfrost_jm_suspend_irq(pfdev);
 	panfrost_mmu_suspend_irq(pfdev);
 	panfrost_gpu_suspend_irq(pfdev);
-	panfrost_gpu_power_off(pfdev);
+	{
+		bool parked = chopin_l2_slow_begin(pfdev);
+
+		panfrost_gpu_power_off(pfdev);
+		chopin_l2_slow_end(pfdev, parked);
+	}
 
 	if (pfdev->comp->pm_features & BIT(GPU_PM_RT)) {
 		clk_disable(pfdev->bus_ace_clock);
