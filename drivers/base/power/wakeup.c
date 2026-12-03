@@ -572,7 +572,9 @@ static void wakeup_source_activate(struct wakeup_source *ws)
 	if (pm_suspend_target_state != PM_SUSPEND_ON) {
 		pr_info("CHOPIN-WAKEUP: '%s' activated during suspend\n",
 			ws->name ? ws->name : "?");
-		dump_stack();
+		/* stack only on request: /sys/power/pm_debug_messages */
+		if (pm_debug_messages_on)
+			dump_stack();
 	}
 
 	/* Increment the counter of events in progress. */
@@ -930,7 +932,8 @@ void pm_system_wakeup(void)
 	 */
 	if (pm_suspend_target_state != PM_SUSPEND_ON) {
 		pr_info("CHOPIN-ABORT: hard wakeup event while suspending\n");
-		dump_stack();
+		if (pm_debug_messages_on)
+			dump_stack();
 	}
 
 	s2idle_wake();
