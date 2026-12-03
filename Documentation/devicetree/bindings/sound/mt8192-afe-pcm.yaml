@@ -39,6 +39,15 @@ properties:
     $ref: /schemas/types.yaml#/definitions/phandle
     description: The phandle of the mediatek topckgen controller
 
+  mediatek,adda-dl-gain:
+    $ref: /schemas/types.yaml#/definitions/uint32
+    maximum: 65535
+    default: 63311
+    description:
+      Default ADDA downlink digital gain (linear, 0 = mute), applied at the
+      start of every playback stream on the ADDA DACs. Boards whose analog
+      path is too loud at the default -0.3 dB can set a lower value here.
+
   power-domains:
     maxItems: 1
 

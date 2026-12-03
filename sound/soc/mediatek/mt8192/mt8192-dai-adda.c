@@ -7,6 +7,7 @@
 //
 
 #include <linux/delay.h>
+#include <linux/property.h>
 #include <linux/regmap.h>
 
 #include "mt8192-afe-clk.h"
@@ -583,13 +584,57 @@ static int mt8192_adda6_only_set(struct snd_kcontrol *kcontrol,
 	return change;
 }
 
+/*
+ * The DL digital gain is applied in hw_params of every playback stream, so
+ * keep the user (or board) value here instead of in the register: a plain
+ * SOC_SINGLE on AFE_ADDA_DL_SRC2_CON1 was overwritten with the default at
+ * each stream start.
+ */
+static int mt8192_adda_dl_gain_get(struct snd_kcontrol *kcontrol,
+				   struct snd_ctl_elem_value *ucontrol)
+{
+	struct snd_soc_component *cmpnt = snd_kcontrol_chip(kcontrol);
+	struct mtk_base_afe *afe = snd_soc_component_get_drvdata(cmpnt);
+	struct mt8192_afe_private *afe_priv = afe->platform_priv;
+
+	ucontrol->value.integer.value[0] = afe_priv->adda_dl_gain;
+	return 0;
+}
+
+static int mt8192_adda_dl_gain_set(struct snd_kcontrol *kcontrol,
+				   struct snd_ctl_elem_value *ucontrol)
+{
+	struct snd_soc_component *cmpnt = snd_kcontrol_chip(kcontrol);
+	struct mtk_base_afe *afe = snd_soc_component_get_drvdata(cmpnt);
+	struct mt8192_afe_private *afe_priv = afe->platform_priv;
+	long gain = ucontrol->value.integer.value[0];
+
+	if (gain < 0 || gain > DL_2_GAIN_CTL_PRE_MASK)
+		return -EINVAL;
+	if (gain == afe_priv->adda_dl_gain)
+		return 0;
+
+	afe_priv->adda_dl_gain = gain;
+
+	/* apply now as well, for a stream that is already running */
+	regmap_update_bits(afe->regmap, AFE_ADDA_DL_SRC2_CON1,
+			   DL_2_GAIN_CTL_PRE_MASK_SFT,
+			   gain << DL_2_GAIN_CTL_PRE_SFT);
+	regmap_update_bits(afe->regmap, AFE_ADDA_3RD_DAC_DL_SRC2_CON1,
+			   DL_2_GAIN_CTL_PRE_MASK_SFT,
+			   gain << DL_2_GAIN_CTL_PRE_SFT);
+
+	return 1;
+}
+
 static const struct snd_kcontrol_new mtk_adda_controls[] = {
 	SOC_SINGLE("Sidetone_Gain", AFE_SIDETONE_GAIN,
 		   SIDE_TONE_GAIN_SFT, SIDE_TONE_GAIN_MASK, 0),
 	SOC_SINGLE_EXT("Sidetone_Positive_Gain_dB", SND_SOC_NOPM, 0, 24, 0,
 		       stf_positive_gain_get, stf_positive_gain_set),
-	SOC_SINGLE("ADDA_DL_GAIN", AFE_ADDA_DL_SRC2_CON1,
-		   DL_2_GAIN_CTL_PRE_SFT, DL_2_GAIN_CTL_PRE_MASK, 0),
+	SOC_SINGLE_EXT("ADDA_DL_GAIN", SND_SOC_NOPM, 0,
+		       DL_2_GAIN_CTL_PRE_MASK, 0,
+		       mt8192_adda_dl_gain_get, mt8192_adda_dl_gain_set),
 	SOC_SINGLE_BOOL_EXT("MTKAIF_DMIC Switch", 0,
 			    mt8192_adda_dmic_get, mt8192_adda_dmic_set),
 	SOC_SINGLE_BOOL_EXT("MTKAIF_ADDA6_ONLY Switch", 0,
@@ -1064,6 +1109,7 @@ static int mtk_dai_adda_hw_params(struct snd_pcm_substream *substream,
 				  struct snd_soc_dai *dai)
 {
 	struct mtk_base_afe *afe = snd_soc_dai_get_drvdata(dai);
+	struct mt8192_afe_private *afe_priv = afe->platform_priv;
 	unsigned int rate = params_rate(params);
 	int id = dai->id;
 
@@ -1086,8 +1132,8 @@ static int mtk_dai_adda_hw_params(struct snd_pcm_substream *substream,
 		if (rate == 8000 || rate == 16000)
 			dl_src2_con0 |= 0x01 << DL_2_VOICE_MODE_CTL_PRE_SFT;
 
-		/* SA suggest apply -0.3db to audio/speech path */
-		dl_src2_con1 = MTK_AFE_ADDA_DL_GAIN_NORMAL <<
+		/* default -0.3 dB (SA), or the ADDA_DL_GAIN / board value */
+		dl_src2_con1 = afe_priv->adda_dl_gain <<
 			       DL_2_GAIN_CTL_PRE_SFT;
 
 		/* turn on down-link gain */
@@ -1338,6 +1384,17 @@ int mt8192_dai_adda_register(struct mtk_base_afe *afe)
 {
 	struct mtk_base_afe_dai *dai;
 	struct mt8192_afe_private *afe_priv = afe->platform_priv;
+	u32 gain;
+
+	/* DL digital gain, linear 0..0xffff; a board may set a lower default */
+	afe_priv->adda_dl_gain = MTK_AFE_ADDA_DL_GAIN_NORMAL;
+	if (!device_property_read_u32(afe->dev, "mediatek,adda-dl-gain", &gain)) {
+		if (gain <= DL_2_GAIN_CTL_PRE_MASK)
+			afe_priv->adda_dl_gain = gain;
+		else
+			dev_warn(afe->dev, "mediatek,adda-dl-gain %u out of range\n",
+				 gain);
+	}
 
 	dai = devm_kzalloc(afe->dev, sizeof(*dai), GFP_KERNEL);
 	if (!dai)
