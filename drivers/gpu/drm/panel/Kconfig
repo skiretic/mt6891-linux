@@ -888,6 +888,20 @@ config DRM_PANEL_RENESAS_R69328
 	  This panel controller can be found in LG Optimus 4X P895 smartphone
 	  in combination with LCD panel.
 
+config DRM_PANEL_RETROID_RP4PRO
+	tristate "Retroid Pocket 4 Pro 750x1334 DSI panel"
+	depends on OF
+	depends on DRM_MIPI_DSI
+	depends on BACKLIGHT_CLASS_DEVICE
+	depends on GPIOLIB
+	depends on DRM_MEDIATEK || DRM_MEDIATEK=n
+	help
+	  Say Y here to enable the 750x1334 MIPI-DSI video mode panel of the
+	  Retroid Pocket 4 Pro (3 lanes, RGB888, unidentified controller with
+	  ID 68 52 02).  With the vendor MediaTek display stack
+	  (DRM_MEDIATEK_V2) the driver also registers the MediaTek panel
+	  parameters that stack needs.
+
 config DRM_PANEL_RONBO_RB070D30
 	tristate "Ronbo Electronics RB070D30 panel"
 	depends on OF
