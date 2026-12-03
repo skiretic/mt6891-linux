@@ -10,6 +10,7 @@
 #include <drm/mediatek_drm.h>
 #include <linux/iommu.h>
 #include <drm/drm_prime.h>
+#include <drm/drm_print.h>
 #include <linux/kmemleak.h>
 
 #include "mtk_drm_drv.h"
@@ -461,12 +462,60 @@ struct sg_table *mtk_gem_prime_get_sg_table(struct drm_gem_object *obj)
 	return sgt;
 }
 
+/*
+ * Without the M4U the display engines scan out one physically contiguous
+ * range that their address registers can reach (the MT6873/MT6885 OVL data
+ * programs 32 address bits).  PRIME buffers are mapped on drm->dev, which
+ * does no DMA itself and carries a 64-bit mask so that dma-direct never
+ * bounces them through swiotlb (a bounced copy would be a stale snapshot,
+ * and a 2 MiB segment cannot be bounced at all).  Check here that the
+ * mapping is something the scanout device (priv->dma_dev) can really read;
+ * otherwise refuse, and the compositor composites the buffer instead.
+ */
+static bool mtk_gem_prime_sgt_scanout_ok(struct drm_device *dev,
+					 struct sg_table *sg, size_t size)
+{
+	struct mtk_drm_private *priv = dev->dev_private;
+	struct device *dma_dev = priv && priv->dma_dev ? priv->dma_dev : dev->dev;
+	u64 limit = min_not_zero(dma_get_mask(dma_dev), dma_dev->bus_dma_limit);
+	struct scatterlist *s;
+	dma_addr_t start, expected;
+	unsigned int i;
+
+	if (!sg || !sg->nents)
+		return false;
+
+	start = expected = sg_dma_address(sg->sgl);
+	for_each_sgtable_dma_sg(sg, s, i) {
+		if (sg_dma_address(s) != expected) {
+			drm_dbg_prime(dev, "import: not contiguous at seg %u (%u segs)\n",
+				      i, sg->nents);
+			return false;
+		}
+		expected = sg_dma_address(s) + sg_dma_len(s);
+	}
+
+	if (expected - start < size || start + size - 1 > limit) {
+		drm_dbg_prime(dev, "import: 0x%llx+0x%zx beyond scanout mask 0x%llx\n",
+			      (u64)start, size, limit);
+		return false;
+	}
+
+	return true;
+}
+
 struct drm_gem_object *
 mtk_gem_prime_import_sg_table(struct drm_device *dev,
 			      struct dma_buf_attachment *attach,
 			      struct sg_table *sg)
 {
 	struct mtk_drm_gem_obj *mtk_gem;
+
+	if (!mtk_gem_prime_sgt_scanout_ok(dev, sg, attach->dmabuf->size)) {
+		dev_info_once(dev->dev,
+			      "PRIME import refused: buffer not contiguous or out of scanout reach (further refusals: drm.debug=0x8)\n");
+		return ERR_PTR(-EINVAL);
+	}
 #ifdef IF_ZERO
 	int ret;
 	struct scatterlist *s;
