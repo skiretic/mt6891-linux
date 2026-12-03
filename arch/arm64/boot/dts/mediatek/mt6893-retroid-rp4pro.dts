@@ -546,3 +546,6 @@
 
 /* display stage A: backlight on disp_pwm0, pipe untouched */
 #include "mt6893-retroid-rp4pro-backlight.dtsi"
+
+/* thermal: hot 95 C / critical 110 C on the CPU LVTS zones */
+#include "mt6893-retroid-rp4pro-thermal.dtsi"
