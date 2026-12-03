@@ -1,0 +1,42 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/*
+ * Retroid Pocket 4 Pro, GPU bring-up stage 2 (research/gpu-bringup.md part 2):
+ * the first-boot tree plus the Mali-G77 MC9 for panfrost (built as a module,
+ * so the GPU rails and MTCMOS islands are only switched on at modprobe).
+ *
+ * Fixed 350 MHz: no operating-points-v2, so panfrost registers no devfreq and
+ * the GPU runs on the mfgpll rate the preloader programmed (stock "Preloader
+ * init freq is 349900").  Stock gpufreq OPP 40 of efuse segment 1 (this
+ * unit) is 350 MHz at vgpu 550 mV / vsram 750 mV.  This tree uses 600 mV
+ * (the doc's R6 fallback, seg-2 value, still below the 800 mV max): stock
+ * adds PTPOD/aging margin at runtime that a fixed table does not, and a GPU
+ * hang here needs hands to recover.  vsram - vgpu = 150 mV, inside the
+ * vendor's -100..+300 mV window.
+ *
+ * min == max makes the regulator core program the voltages when the
+ * regulators register at boot (owner accepted); enabling happens in
+ * panfrost's probe (mt6893_gpu_dt_rails_on).  Both rails are GPU-only here.
+ */
+
+#include "mt6893-retroid-rp4pro.dts"
+
+&mt6315_7_vbuck1 {
+	regulator-min-microvolt = <600000>;
+	regulator-max-microvolt = <600000>;
+};
+
+&mt_pmic_vsram_others_ldo_reg {
+	regulator-min-microvolt = <750000>;
+	regulator-max-microvolt = <750000>;
+};
+
+/*
+ * MTCMOS islands come from the scpsys MTCMOS clock provider (clk-mt6893-pg,
+ * MFG0-6 PWR_CON only), so the SPM power-controller stays unbound and LK's
+ * display power state is untouched.
+ */
+&mali {
+	mali-supply = <&mt6315_7_vbuck1>;
+	sram-supply = <&mt_pmic_vsram_others_ldo_reg>;
+	status = "okay";
+};
