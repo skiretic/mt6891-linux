@@ -27,6 +27,7 @@
 #include <dt-bindings/gpio/gpio.h>
 #include <dt-bindings/interrupt-controller/irq.h>
 #include <dt-bindings/phy/phy.h>
+#include <dt-bindings/pinctrl/mt65xx.h>
 #include "mt6893.dtsi"
 
 / {
@@ -66,8 +67,21 @@
 			height = <1334>;
 			stride = <3072>;
 			format = "a8r8g8b8";
+			/*
+			 * simpledrm reads the panel's mounting from here:
+			 * rotation 90 = "Right Side Up", which the DRM fbdev
+			 * client turns into FB_ROTATE_CW, the same as
+			 * fbcon=rotate:1 (D-pad on the left).  Compositors read
+			 * it from the connector's "panel orientation" property.
+			 */
+			panel = <&rp4_panel>;
 			status = "okay";
 		};
+	};
+
+	/* Physical panel description for simpledrm (no driver binds it). */
+	rp4_panel: panel {
+		rotation = <90>;
 	};
 
 	/*
@@ -419,12 +433,12 @@
 		pins-cmd-dat {
 			pinmux = <0x3401>, <0x3501>, <0x3601>, <0x3701>, <0x3801>;
 			input-enable;
-			bias-pull-up;
+			bias-pull-up = <MTK_PUPD_SET_R1R0_01>;
 			drive-strength = <4>;
 		};
 		pins-clk {
 			pinmux = <0x3301>;
-			bias-pull-down;
+			bias-pull-down = <MTK_PUPD_SET_R1R0_10>;
 			drive-strength = <4>;
 		};
 	};
