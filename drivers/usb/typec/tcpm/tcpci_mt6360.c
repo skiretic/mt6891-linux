@@ -11,6 +11,7 @@
 #include <linux/of.h>
 #include <linux/platform_device.h>
 #include <linux/regmap.h>
+#include <linux/regulator/consumer.h>
 #include <linux/usb/role.h>
 #include <linux/usb/tcpci.h>
 #include <linux/usb/tcpm.h>
@@ -41,6 +42,8 @@ struct mt6360_tcpc_info {
 	struct tcpci_data tdata;
 	struct tcpci *tcpci;
 	struct device *dev;
+	struct regulator *vbus;
+	bool vbus_on;
 	int irq;
 };
 
@@ -151,6 +154,35 @@ static int mt6360_tcpc_init(struct tcpci *tcpci, struct tcpci_data *tdata)
 	return regmap_write(regmap, MT6360_REG_MODECTRL2, 0x7A);
 }
 
+/*
+ * rp4pro: source VBUS.  The MT6360 TCPC has no VBUS switch of its own; on
+ * this board the 5 V for a sink partner (OTG) is the MT6360 charger's boost
+ * (stock live.dts otg_vbus "usb-otg-vbus" under mt6360_chg).  Follow the
+ * tcpci_mt6370 pattern with an optional "vbus" supply, but track our own
+ * enable so a boost left on by the bootloader cannot unbalance the count.
+ * Return 0 so tcpci still issues the TCPC VBUS commands as before.
+ */
+static int mt6360_tcpc_set_vbus(struct tcpci *tcpci, struct tcpci_data *tdata,
+				bool source, bool sink)
+{
+	struct mt6360_tcpc_info *mti = container_of(tdata, struct mt6360_tcpc_info, tdata);
+	int ret;
+
+	if (source == mti->vbus_on)
+		return 0;
+
+	ret = source ? regulator_enable(mti->vbus) : regulator_disable(mti->vbus);
+	if (ret) {
+		dev_err(mti->dev, "VBUS source %s failed: %d\n", source ? "on" : "off", ret);
+		return ret;
+	}
+
+	mti->vbus_on = source;
+	dev_info(mti->dev, "VBUS source %s\n", source ? "on" : "off");
+
+	return 0;
+}
+
 static irqreturn_t mt6360_irq(int irq, void *dev_id)
 {
 	struct mt6360_tcpc_info *mti = dev_id;
@@ -180,6 +212,16 @@ static int mt6360_tcpc_probe(struct platform_device *pdev)
 		return mti->irq;
 
 	mti->tdata.init = mt6360_tcpc_init;
+
+	mti->vbus = devm_regulator_get_optional(&pdev->dev, "vbus");
+	if (IS_ERR(mti->vbus)) {
+		ret = PTR_ERR(mti->vbus);
+		if (ret != -ENODEV)
+			return dev_err_probe(&pdev->dev, ret, "Failed to get vbus supply\n");
+		mti->vbus = NULL;
+	} else {
+		mti->tdata.set_vbus = mt6360_tcpc_set_vbus;
+	}
 
 	mti->tcpci = tcpci_register_port(&pdev->dev, &mti->tdata);
 	if (IS_ERR(mti->tcpci)) {
@@ -233,6 +275,8 @@ static void mt6360_tcpc_remove(struct platform_device *pdev)
 
 	disable_irq(mti->irq);
 	tcpci_unregister_port(mti->tcpci);
+	if (mti->vbus_on)
+		regulator_disable(mti->vbus);
 }
 
 static int __maybe_unused mt6360_tcpc_suspend(struct device *dev)
