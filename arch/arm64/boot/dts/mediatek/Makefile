@@ -4,6 +4,7 @@ dtb-$(CONFIG_ARCH_MEDIATEK) += mt6755-evb.dtb
 dtb-$(CONFIG_ARCH_MEDIATEK) += mt6893-xiaomi-chopin.dtb
 dtb-$(CONFIG_ARCH_MEDIATEK) += mt6893-retroid-rp4pro.dtb
 dtb-$(CONFIG_ARCH_MEDIATEK) += mt6893-retroid-rp4pro-drm.dtb
+dtb-$(CONFIG_ARCH_MEDIATEK) += mt6893-retroid-rp4pro-gpu.dtb
 
 # Compile this board's DTB with symbols (-@), i.e. keep the __symbols__ node.
 #

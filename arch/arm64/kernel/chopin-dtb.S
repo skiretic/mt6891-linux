@@ -14,6 +14,8 @@
 _binary_chopin_board_dtb_start:
 #if defined(CONFIG_MT6893_EMBEDDED_DTB_RP4PRO_DRM)
 	.incbin "arch/arm64/kernel/rp4pro-drm-board.dtb"
+#elif defined(CONFIG_MT6893_EMBEDDED_DTB_RP4PRO_GPU)
+	.incbin "arch/arm64/kernel/rp4pro-gpu-board.dtb"
 #elif defined(CONFIG_MT6893_EMBEDDED_DTB_RP4PRO)
 	.incbin "arch/arm64/kernel/rp4pro-board.dtb"
 #else
