@@ -1,0 +1,54 @@
+// SPDX-License-Identifier: (GPL-2.0 OR MIT)
+/*
+ * Retroid Pocket 4 Pro: Wi-Fi / Bluetooth (MT6893 CONNAC2 consys + MT6635 A-die).
+ *
+ * Only takes effect with the downstream stack built in
+ * (make rp4pro_defconfig rp4pro_wifi.config).  Without it nothing binds to
+ * consys/wifi/bt/btif and only the two carve-outs below are reserved.
+ *
+ * Carve-outs: the stock 4.19 kernel places both pools dynamically
+ * (alloc-ranges); on fw 1.0.0.167 they landed at consys 0x8fb00000+0x450000
+ * and wifi 0xbc000000+0xf20000 (stock dmesg: EmiPhyBase:0x8fb00000,
+ * pucRsvMemBase 0xbc000000).  Pinned here at the same addresses so the
+ * layout matches stock and nothing else in this tree can move them.
+ *
+ * Power: conninfra is built with MTK_CONNINFRA_CLOCK_BUFFER_API_AVAILABLE=0,
+ * so it writes SPM CONN_PWR_CON (0x10006304) and the CONN bits of the infra
+ * bus protection directly; no genpd and no scpsys power-controller binding
+ * (which this tree keeps unbound to protect LK's display pipe).
+ * Rails: vcn13, vcn18, vcn33_1_bt, vcn33_1_wifi, vcn33_2_wifi (MT6359P);
+ * the supplies come from mt6893.dtsi and have no other consumer on RP4.
+ */
+
+/delete-node/ &wifi_mem;
+
+&reserved_memory {
+	consys_mem: consys-reserve-memory@8fb00000 {
+		compatible = "mediatek,consys-reserve-memory";
+		reg = <0x0 0x8fb00000 0x0 0x450000>;
+		no-map;
+	};
+
+	/*
+	 * "size" is redundant with reg for the reserved-memory core, but the
+	 * gen4m AXI HIF reads it (axiGetRsvMemSizeRsvedByKernel, u64) to size
+	 * its pre-allocated DMA pool; keep both.
+	 */
+	wifi_mem: wifi-reserve-memory@bc000000 {
+		compatible = "shared-dma-pool";
+		reg = <0x0 0xbc000000 0x0 0xf20000>;
+		size = <0x0 0xf20000>;
+		no-map;
+	};
+};
+
+/* mt6893.dtsi points memory-region at chopin's raw phandle 0xed */
+&consys {
+	memory-region = <&consys_mem>;
+	status = "okay";
+};
+
+&wifi {
+	memory-region = <&wifi_mem>;
+	status = "okay";
+};
