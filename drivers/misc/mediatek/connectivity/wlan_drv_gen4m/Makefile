@@ -580,12 +580,10 @@ ifneq ($(PLATFORM_FLAGS), )
     ccflags-y += $(PLATFORM_FLAGS)
 endif
 
-ifeq ($(CONFIG_MTK_WIFI_ONLY),$(filter $(CONFIG_MTK_WIFI_ONLY),m y))
-obj-$(CONFIG_MTK_WIFI_ONLY) += $(MODULE_NAME).o
-else
+# rp4pro: the stock test below is true when CONFIG_MTK_WIFI_ONLY is empty
+# (filter of nothing is nothing), which selected obj-$(empty); the old
+# unconditional obj-y hid that.  MTK_WIFI_ONLY does not exist here.
 obj-$(CONFIG_MTK_COMBO_WIFI) += $(MODULE_NAME).o
-#obj-y += $(MODULE_NAME).o
-endif
 
 # obj-$(CONFIG_MTK_COMBO_WIFI) above decides y or m.  The old obj-y lines
 # here forced a built-in object; CONFIG_WLAN_DRV_BUILD_IN was never a Kconfig

@@ -581,6 +581,7 @@ module_init(connfem_mod_init);
 module_exit(connfem_mod_exit);
 
 MODULE_LICENSE("GPL");
+MODULE_IMPORT_NS("IIO_CONSUMER");
 MODULE_DESCRIPTION("Connsys FEM (Front-End-Module) Driver");
 MODULE_AUTHOR("Dennis Lin <dennis.lin@mediatek.com>");
 MODULE_AUTHOR("Brad Chou <brad.chou@mediatek.com>");

@@ -2061,6 +2061,8 @@ void conninfra_core_pre_cal_blocking(void)
 	if (diff > BLOCKING_CHECK_MONITOR_THREAD)
 		pr_info("blocking spent [%lu]", diff);
 }
+/* used by wmt_chrdev_wifi (wifi_pwr_on.c) when built as modules */
+EXPORT_SYMBOL(conninfra_core_pre_cal_blocking);
 #endif
 
 static void _conninfra_core_update_rst_status(enum chip_rst_status status)

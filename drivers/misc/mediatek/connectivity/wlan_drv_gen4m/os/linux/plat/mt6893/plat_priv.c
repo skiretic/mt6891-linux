@@ -90,7 +90,15 @@ int32_t kalCheckTputLoad(IN struct ADAPTER *prAdapter,
 
 void kalSetTaskUtilMinPct(IN int pid, IN unsigned int min)
 {
-#if KERNEL_VERSION(5, 4, 0) <= CFG80211_VERSION_CODE
+#if defined(MODULE)
+	/*
+	 * rp4pro module build: sched_setattr() and find_task_by_vpid() are
+	 * not exported to modules.  This is only a uclamp boost hint for the
+	 * TX/RX/HIF threads under high throughput; skip it.
+	 */
+	(void)pid;
+	(void)min;
+#elif KERNEL_VERSION(5, 4, 0) <= CFG80211_VERSION_CODE
 	int ret = 0;
 	unsigned int blc_1024;
 	struct task_struct *p;
