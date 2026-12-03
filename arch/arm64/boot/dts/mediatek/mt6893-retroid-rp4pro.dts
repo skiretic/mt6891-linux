@@ -642,7 +642,14 @@
 
 &i2c0 {
 	status = "okay";
-	clock-frequency = <400000>;
+	/*
+	 * Stock runs 400 kHz, but on mainline every read from the touch
+	 * controller returns a few zero bits and then 0xff (no data), and
+	 * writes ACK only now and then: run the bus at 100 kHz (4x the time
+	 * per bit for slow edges and a slow slave).  The touch frame
+	 * (28 bytes) still reads in about 3 ms.
+	 */
+	clock-frequency = <100000>;
 	pinctrl-names = "default";
 	pinctrl-0 = <&i2c0_pins>;
 
