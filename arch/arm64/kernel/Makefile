@@ -103,6 +103,7 @@ board-dtb-$(CONFIG_MT6893_EMBEDDED_DTB_RP4PRO_DRM)	:= rp4pro-drm-board.dtb
 board-dtb-$(CONFIG_MT6893_EMBEDDED_DTB_RP4PRO_GPU)	:= rp4pro-gpu-board.dtb
 board-dtb-$(CONFIG_MT6893_EMBEDDED_DTB_RP4PRO_DRM_GPU)	:= rp4pro-drm-gpu-board.dtb
 board-dtb-$(CONFIG_MT6893_EMBEDDED_DTB_RP4PRO_AUDIO)	:= rp4pro-audio-board.dtb
+board-dtb-$(CONFIG_MT6893_EMBEDDED_DTB_RP4PRO_DRM_GPU_AUDIO)	:= rp4pro-drm-gpu-audio-board.dtb
 board-dtb-y ?= chopin-board.dtb
 targets += $(board-dtb-y)
 $(obj)/chopin-dtb.o: $(obj)/$(board-dtb-y)
