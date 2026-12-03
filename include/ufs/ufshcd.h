@@ -1214,6 +1214,12 @@ struct ufs_hba {
 	struct ufs_clk_gating clk_gating;
 	/* Control to enable/disable host capabilities */
 	u32 caps;
+	/*
+	 * Write guard (ufshcd_core.wp_guard): normal LUs (bit = LUN) whose
+	 * unit descriptor was read and showed an enabled, non-boot LU.  Only
+	 * these may take data writes, and only inside the wp_lun window.
+	 */
+	u32 wp_lu_ok;
 
 	struct devfreq *devfreq;
 	struct ufs_clk_scaling clk_scaling;

@@ -154,6 +154,126 @@ module_param_cb(dev_cmd_timeout, &dev_cmd_timeout_ops, &dev_cmd_timeout, 0644);
 MODULE_PARM_DESC(dev_cmd_timeout,
 		 "UFS Device command timeout in milliseconds. Defaults to 1.5s. Supported values range from 1ms to 30 seconds inclusively");
 
+/*
+ * Write guard (Retroid Pocket 4 Pro bring-up).
+ *
+ * With wp_guard set (the default, read-only parameters, so only the kernel
+ * command line can change them) nothing reaches the UFS device that can
+ * change its contents or its configuration:
+ *  - SCSI commands pass an allowlist of read-type opcodes.  WRITE(10) and
+ *    WRITE(16) pass only when they lie wholly inside [wp_first_lba,
+ *    wp_last_lba] of LUN wp_lun, and that LU was seen enabled and not a
+ *    boot LU in its unit descriptor.  Everything else (UNMAP, WRITE SAME,
+ *    FORMAT UNIT, WRITE BUFFER, SECURITY PROTOCOL OUT, MODE SELECT, ...)
+ *    completes with DATA PROTECT / WRITE PROTECTED and never reaches the
+ *    controller.  The default wp_lun = -1 means no write at all.
+ *  - Query requests: reads pass; of the writes only the volatile ones the
+ *    core needs to bring the device up pass (fDeviceInit set,
+ *    fBackgroundOpsEn, wExceptionEventControl).  Descriptor writes and all
+ *    other attribute/flag writes get -EPERM.
+ *  - Raw UPIU (ufs-bsg) and advanced RPMB requests: only NOP and read
+ *    queries pass.
+ * With conservative_pm set (default) the host also runs without clock
+ * gating, clock scaling, runtime autosuspend, auto-hibern8, WriteBooster
+ * and inline crypto: one link start-up and one power mode change, then
+ * the link stays where it is until shutdown.
+ */
+static bool wp_guard = true;
+module_param(wp_guard, bool, 0444);
+MODULE_PARM_DESC(wp_guard, "Refuse every command that can change UFS contents or configuration, except writes inside the wp_lun window (default: 1)");
+
+static int wp_lun = -1;
+module_param(wp_lun, int, 0444);
+MODULE_PARM_DESC(wp_lun, "LUN that may take data writes inside [wp_first_lba, wp_last_lba]; -1 = none (default)");
+
+static unsigned long long wp_first_lba;
+module_param(wp_first_lba, ullong, 0444);
+MODULE_PARM_DESC(wp_first_lba, "First writable logical block of wp_lun");
+
+static unsigned long long wp_last_lba;
+module_param(wp_last_lba, ullong, 0444);
+MODULE_PARM_DESC(wp_last_lba, "Last writable logical block of wp_lun (inclusive); 0 = no window");
+
+static bool conservative_pm = true;
+module_param(conservative_pm, bool, 0444);
+MODULE_PARM_DESC(conservative_pm, "No clock gating/scaling, runtime autosuspend, auto-hibern8, WriteBooster or crypto (default: 1)");
+
+static bool ufshcd_wp_lba_ok(struct ufs_hba *hba, struct scsi_cmnd *cmd,
+			     u64 lba, u32 nr_blocks)
+{
+	u64 lun = cmd->device->lun;
+
+	if (wp_lun < 0 || lun != (u64)wp_lun || lun >= 32)
+		return false;
+	if (!(hba->wp_lu_ok & BIT(lun)))
+		return false;
+	if (!nr_blocks || wp_last_lba < wp_first_lba || !wp_last_lba)
+		return false;
+	if (lba < wp_first_lba || lba > wp_last_lba)
+		return false;
+	return nr_blocks - 1 <= wp_last_lba - lba;
+}
+
+static bool ufshcd_wp_scsi_allowed(struct ufs_hba *hba, struct scsi_cmnd *cmd)
+{
+	const u8 *cdb = cmd->cmnd;
+
+	if (!wp_guard)
+		return true;
+
+	switch (cdb[0]) {
+	case TEST_UNIT_READY:
+	case REQUEST_SENSE:
+	case READ_6:
+	case INQUIRY:
+	case MODE_SENSE:
+	case START_STOP:
+	case READ_CAPACITY:
+	case READ_10:
+	case SYNCHRONIZE_CACHE:
+	case READ_BUFFER:
+	case MODE_SENSE_10:
+	case READ_16:
+	case SERVICE_ACTION_IN_16:
+	case REPORT_LUNS:
+	case SECURITY_PROTOCOL_IN:
+	case MAINTENANCE_IN:
+	case READ_12:
+		return true;
+	case WRITE_10:
+		return ufshcd_wp_lba_ok(hba, cmd, get_unaligned_be32(&cdb[2]),
+					get_unaligned_be16(&cdb[7]));
+	case WRITE_16:
+		return ufshcd_wp_lba_ok(hba, cmd, get_unaligned_be64(&cdb[2]),
+					get_unaligned_be32(&cdb[10]));
+	default:
+		return false;
+	}
+}
+
+static bool ufshcd_wp_query_allowed(u8 opcode, u8 idn)
+{
+	if (!wp_guard)
+		return true;
+
+	switch (opcode) {
+	case UPIU_QUERY_OPCODE_NOP:
+	case UPIU_QUERY_OPCODE_READ_DESC:
+	case UPIU_QUERY_OPCODE_READ_ATTR:
+	case UPIU_QUERY_OPCODE_READ_FLAG:
+		return true;
+	case UPIU_QUERY_OPCODE_SET_FLAG:
+		return idn == QUERY_FLAG_IDN_FDEVICEINIT ||
+		       idn == QUERY_FLAG_IDN_BKOPS_EN;
+	case UPIU_QUERY_OPCODE_CLEAR_FLAG:
+		return idn == QUERY_FLAG_IDN_BKOPS_EN;
+	case UPIU_QUERY_OPCODE_WRITE_ATTR:
+		return idn == QUERY_ATTR_IDN_EE_CONTROL;
+	default:
+		return false;
+	}
+}
+
 #define ufshcd_toggle_vreg(_dev, _vreg, _on)				\
 	({                                                              \
 		int _ret;                                               \
@@ -3097,6 +3217,15 @@ static enum scsi_qc_status ufshcd_queuecommand(struct Scsi_Host *host,
 	int err = 0;
 	struct ufs_hw_queue *hwq = NULL;
 
+	if (unlikely(!ufshcd_wp_scsi_allowed(hba, cmd))) {
+		dev_warn_ratelimited(hba->dev,
+			"write guard: refused opcode 0x%02x to LUN %llu\n",
+			cmd->cmnd[0], cmd->device->lun);
+		scsi_build_sense(cmd, 0, DATA_PROTECT, 0x27, 0x00);
+		scsi_done(cmd);
+		return 0;
+	}
+
 	switch (hba->ufshcd_state) {
 	case UFSHCD_STATE_OPERATIONAL:
 		break;
@@ -3393,6 +3522,18 @@ static int ufshcd_exec_dev_cmd(struct ufs_hba *hba,
 
 	if (WARN_ON_ONCE(!cmd))
 		return -ENOMEM;
+
+	if (cmd_type == DEV_CMD_TYPE_QUERY) {
+		struct utp_upiu_query *q = &hba->dev_cmd.query.request.upiu_req;
+
+		if (!ufshcd_wp_query_allowed(q->opcode, q->idn)) {
+			dev_warn(hba->dev,
+				 "write guard: refused query opcode 0x%02x idn 0x%02x\n",
+				 q->opcode, q->idn);
+			err = -EPERM;
+			goto out;
+		}
+	}
 
 	tag = scsi_cmd_to_rq(cmd)->tag;
 
@@ -5515,6 +5656,17 @@ static void ufshcd_lu_init(struct ufs_hba *hba, struct scsi_device *sdev)
 			lun_qdepth = 1;
 		kfree(desc_buf);
 		goto set_qdepth;
+	}
+
+	if (lun < 32 && lun < hba->dev_info.max_lu_supported) {
+		dev_info(hba->dev,
+			 "LU %u: enable %u boot_lun_id %u write_protect %u\n",
+			 lun, desc_buf[UNIT_DESC_PARAM_LU_ENABLE],
+			 desc_buf[UNIT_DESC_PARAM_BOOT_LUN_ID],
+			 desc_buf[UNIT_DESC_PARAM_LU_WR_PROTECT]);
+		if (desc_buf[UNIT_DESC_PARAM_LU_ENABLE] &&
+		    !desc_buf[UNIT_DESC_PARAM_BOOT_LUN_ID])
+			hba->wp_lu_ok |= BIT(lun);
 	}
 
 	if (desc_buf[UNIT_DESC_PARAM_LU_Q_DEPTH]) {
@@ -7776,6 +7928,15 @@ int ufshcd_exec_raw_upiu_cmd(struct ufs_hba *hba,
 	enum utp_ocs ocs_value;
 	u8 tm_f = req_upiu->header.tm_function;
 
+	if (wp_guard && msgcode != UPIU_TRANSACTION_NOP_OUT &&
+	    (msgcode != UPIU_TRANSACTION_QUERY_REQ ||
+	     !ufshcd_wp_query_allowed(req_upiu->qr.opcode, req_upiu->qr.idn) ||
+	     desc_op == UPIU_QUERY_OPCODE_WRITE_DESC)) {
+		dev_warn(hba->dev, "write guard: refused raw upiu 0x%02x\n",
+			 msgcode);
+		return -EPERM;
+	}
+
 	switch (msgcode) {
 	case UPIU_TRANSACTION_NOP_OUT:
 		cmd_type = DEV_CMD_TYPE_NOP;
@@ -7845,6 +8006,11 @@ int ufshcd_advanced_rpmb_req_handler(struct ufs_hba *hba, struct utp_upiu_req *r
 	u8 *ehs_data;
 	u16 ehs_len;
 	int ehs = (hba->capabilities & MASK_EHSLUTRD_SUPPORTED) ? 2 : 0;
+
+	if (wp_guard) {
+		dev_warn(hba->dev, "write guard: refused advanced RPMB request\n");
+		return -EPERM;
+	}
 
 	ufshcd_dev_man_lock(hba);
 
@@ -11213,6 +11379,31 @@ int ufshcd_init(struct ufs_hba *hba, void __iomem *mmio_base, unsigned int irq)
 	err = ufshcd_hba_init(hba);
 	if (err)
 		goto out_error;
+
+	/*
+	 * Bring-up: the vendor init above may have asked for power and
+	 * performance features; drop them so the link sees no power mode
+	 * change after the first one and no device flag is touched for them.
+	 */
+	if (conservative_pm) {
+		hba->caps &= ~(UFSHCD_CAP_CLK_GATING |
+			       UFSHCD_CAP_HIBERN8_WITH_CLK_GATING |
+			       UFSHCD_CAP_CLK_SCALING |
+			       UFSHCD_CAP_AUTO_BKOPS_SUSPEND |
+			       UFSHCD_CAP_RPM_AUTOSUSPEND |
+			       UFSHCD_CAP_WB_EN |
+			       UFSHCD_CAP_WB_WITH_CLK_SCALING |
+			       UFSHCD_CAP_CRYPTO |
+			       UFSHCD_CAP_AGGR_POWER_COLLAPSE |
+			       UFSHCD_CAP_DEEPSLEEP |
+			       UFSHCD_CAP_TEMP_NOTIF);
+		hba->quirks |= UFSHCD_QUIRK_BROKEN_AUTO_HIBERN8;
+		hba->ahit = 0;
+	}
+	dev_info(hba->dev,
+		 "write guard %s (lun %d lba %llu..%llu), conservative pm %s, caps 0x%x\n",
+		 wp_guard ? "on" : "OFF", wp_lun, wp_first_lba, wp_last_lba,
+		 conservative_pm ? "on" : "off", hba->caps);
 
 	/* Read capabilities registers */
 	err = ufshcd_hba_capabilities(hba);
