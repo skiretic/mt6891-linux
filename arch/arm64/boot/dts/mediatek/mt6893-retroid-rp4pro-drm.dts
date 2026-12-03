@@ -1,0 +1,168 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/*
+ * Retroid Pocket 4 Pro, display stage B: the vendor mediatek_v2 DRM pipeline
+ * (as on chopin) drives DSI0 and the panel; simplefb hands over to it through
+ * aperture removal.  Same board tree as mt6893-retroid-rp4pro.dts otherwise.
+ *
+ * Main path (mt6885_mtk_ddp_main in mediatek_v2): OVL0_2L -> OVL0 -> RDMA0 ->
+ * COLOR0 -> CCORR0 -> AAL0 -> GAMMA0 -> POSTMASK0 -> DITHER0 -> DSI0 (+PWM0).
+ *
+ * GCE (gce_mbox, gce_mbox_m) is enabled: the v2 stack drives the pipe through
+ * the vendor CMDQ mailbox (MTK_CMDQ_MBOX_EXT), as the built chopin kernel does.
+ *
+ * Deliberately still off: M4U (iommu0 is "mediatek,iommu_v0", which no driver
+ * in this tree matches; disabled so of_iommu does not wait on it), SMI
+ * (the dtsi nodes carry no compatible mainline mtk-smi matches), the SCPSYS
+ * power-controller (audio only; the display MTCMOS is a no-op
+ * placeholder clock in clk-mt6893-pg).
+ *
+ * Sources (rp4pro project): research/display-bringup.md,
+ * research/panel-nt36672a.md, device-snapshot/live.dts.
+ */
+
+#include "mt6893-retroid-rp4pro.dts"
+
+/ {
+	/*
+	 * Panel rails.  Stock switches them as bare GPIOs (lcm-vdd18-gpios,
+	 * bias-gpios) and never writes the OCP2131 bias chip on i2c6 0x3e
+	 * (it reads 0x0f/0x0f = +-5.5 V, LK or chip default).  regulator-boot-on
+	 * is required: without it regulator-fixed requests the enable GPIO low
+	 * at probe and cuts the panel LK left running.
+	 */
+	lcm_vdd28: regulator-lcm-vdd28 {
+		compatible = "regulator-fixed";
+		regulator-name = "lcm_vdd28";
+		regulator-min-microvolt = <2800000>;
+		regulator-max-microvolt = <2800000>;
+		gpio = <&pio 13 GPIO_ACTIVE_HIGH>;
+		enable-active-high;
+		/* stock never switches it */
+		regulator-boot-on;
+		regulator-always-on;
+	};
+
+	lcm_vdd18: regulator-lcm-vdd18 {
+		compatible = "regulator-fixed";
+		regulator-name = "lcm_vdd18";
+		regulator-min-microvolt = <1800000>;
+		regulator-max-microvolt = <1800000>;
+		gpio = <&pio 14 GPIO_ACTIVE_HIGH>;
+		enable-active-high;
+		regulator-boot-on;
+	};
+
+	lcm_vsp: regulator-lcm-vsp {
+		compatible = "regulator-fixed";
+		regulator-name = "lcm_vsp";
+		regulator-min-microvolt = <5500000>;
+		regulator-max-microvolt = <5500000>;
+		gpio = <&pio 27 GPIO_ACTIVE_HIGH>;
+		enable-active-high;
+		regulator-boot-on;
+	};
+
+	/* negative rail; regulator-fixed cannot express the sign */
+	lcm_vsn: regulator-lcm-vsn {
+		compatible = "regulator-fixed";
+		regulator-name = "lcm_vsn";
+		regulator-min-microvolt = <5500000>;
+		regulator-max-microvolt = <5500000>;
+		gpio = <&pio 28 GPIO_ACTIVE_HIGH>;
+		enable-active-high;
+		regulator-boot-on;
+	};
+};
+
+/* ---------------------------------------------------- display pipeline */
+
+&disp_ovl0 { status = "okay"; };
+&disp_ovl0_2l { status = "okay"; };
+&disp_rdma0 { status = "okay"; };
+&disp_wdma0 { status = "okay"; };
+&disp_color0 { status = "okay"; };
+&disp_ccorr0 { status = "okay"; };
+&disp_aal0 { status = "okay"; };
+&disp_gamma0 { status = "okay"; };
+&disp_dither0 { status = "okay"; };
+&disp_postmask0 { status = "okay"; };
+&disp_mutex0 { status = "okay"; };
+&mipi_tx_config0 { status = "okay"; };
+
+/*
+ * The dtsi GCE clock specifiers (infracfg_ao 0xa/0xb/0x1b) decode to
+ * PWM1/PWM2/CPUM in this tree's numbering; name the GCE gates instead.
+ */
+&gce_mbox {
+	clocks = <&infracfg_ao CLK_INFRA_AO_GCE>,
+		 <&infracfg_ao CLK_INFRA_AO_GCE_26M>;
+	status = "okay";
+};
+
+&gce_mbox_sec {
+	clocks = <&infracfg_ao CLK_INFRA_AO_GCE>;
+};
+
+&gce_mbox_m {
+	clocks = <&infracfg_ao CLK_INFRA_AO_GCE2>,
+		 <&infracfg_ao CLK_INFRA_AO_GCE_26M>;
+	status = "okay";
+};
+
+&gce_mbox_m_sec {
+	clocks = <&infracfg_ao CLK_INFRA_AO_GCE2>;
+};
+
+/*
+ * The chopin pinctrl states select GPIO42 as LCM reset and a DSI TE pin for
+ * the vendor ESD path; the panel driver owns GPIO42 here and the RP4 panel is
+ * video mode, so drop them.
+ */
+&dispsys_config {
+	/delete-property/ pinctrl-names;
+	/delete-property/ pinctrl-0;
+	/delete-property/ pinctrl-1;
+	/delete-property/ pinctrl-2;
+};
+
+/*
+ * DSI0 as chopin describes it (mt6873 compatibles, proven with mediatek_v2 on
+ * this die).  Stock 4.19 uses "mediatek,mt6885-dsi"; in mediatek_v2 the two
+ * differ only in need_bypass_shadow/need_wait_fifo/max_vfp - the fallback to
+ * try if the link does not come up.
+ */
+&dsi0 {
+	status = "okay";
+
+	panel@0 {
+		compatible = "retroid,rp4pro-panel";
+		reg = <0>;
+		reset-gpios = <&pio 42 GPIO_ACTIVE_LOW>;
+		vci-supply = <&lcm_vdd28>;
+		vddi-supply = <&lcm_vdd18>;
+		vsp-supply = <&lcm_vsp>;
+		vsn-supply = <&lcm_vsn>;
+		backlight = <&backlight>;
+		/* top of the panel at the device's right: fbcon=rotate:1 */
+		rotation = <90>;
+
+		port {
+			panel_in: endpoint {
+				remote-endpoint = <&dsi_out>;
+			};
+		};
+	};
+
+	ports {
+		#address-cells = <1>;
+		#size-cells = <0>;
+
+		port@0 {
+			reg = <0>;
+
+			dsi_out: endpoint {
+				remote-endpoint = <&panel_in>;
+			};
+		};
+	};
+};
