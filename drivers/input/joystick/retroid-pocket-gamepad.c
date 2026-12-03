@@ -101,6 +101,19 @@ module_param(invert_y, bool, 0444);
 MODULE_PARM_DESC(invert_y, "Invert stick Y axes (vendor driver negates them)");
 
 /*
+ * Left stick X comes from the MCU reversed on the RP4 Pro (measured: left =
+ * +1323, right = -1184).  The right stick X has not been measured yet; it
+ * gets its own switch with the same default.
+ */
+static bool invert_x = true;
+module_param(invert_x, bool, 0444);
+MODULE_PARM_DESC(invert_x, "Invert left stick X axis (MCU reports it reversed)");
+
+static bool invert_rx = true;
+module_param(invert_rx, bool, 0444);
+MODULE_PARM_DESC(invert_rx, "Invert right stick X axis (default as invert_x; unverified on hardware)");
+
+/*
  * Button bitmap, bit 15 first.  The bit names are the printed labels; the
  * face buttons are in Nintendo layout (A right, B bottom, X top, Y left), and
  * the codes are positional per the Linux gamepad spec
@@ -314,9 +327,11 @@ static void rpg_handle_input(struct rpg *rpg, const u8 *p)
 	for (i = 0; i < 16; i++)
 		input_report_key(input, rpg_buttons[i], bits & BIT(15 - i));
 
-	rpg_stick_report(rpg, &rpg->left, ABS_X, ABS_Y, lx, invert_y ? -ly : ly,
+	rpg_stick_report(rpg, &rpg->left, ABS_X, ABS_Y, invert_x ? -lx : lx,
+			 invert_y ? -ly : ly,
 			 READ_ONCE(deadzone_left));
-	rpg_stick_report(rpg, &rpg->right, ABS_RX, ABS_RY, rx, invert_y ? -ry : ry,
+	rpg_stick_report(rpg, &rpg->right, ABS_RX, ABS_RY, invert_rx ? -rx : rx,
+			 invert_y ? -ry : ry,
 			 READ_ONCE(deadzone_right));
 	input_report_abs(input, ABS_Z, clamp_t(int, RPG_TRIG_REST - l2, 0, RPG_TRIG_RANGE));
 	input_report_abs(input, ABS_RZ, clamp_t(int, RPG_TRIG_REST - r2, 0, RPG_TRIG_RANGE));
