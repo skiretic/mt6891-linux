@@ -152,13 +152,27 @@
 			no-map;
 		};
 		/*
-		 * LK's pstore region.  ramoops is attached to it from the
-		 * cmdline (ramoops.mem_address=0x48090000 ...) with the stock
-		 * layout, as chopin does; no "ramoops" node here so the two
-		 * cannot disagree.
+		 * LK's pstore region.  Kept reserved but NOT used by ramoops
+		 * any more: once an exception boot has saved it to expdb
+		 * (kedump SYS_PSTORE_RAW + KEDUMP_CRC), LK copies that saved
+		 * image back over this range on every later boot until the
+		 * expdb header is erased (stock aee_aedv does that; we
+		 * cannot), so nothing written here outlives a reset.
 		 */
 		mblock-14-pstore@48090000 {
 			reg = <0x0 0x48090000 0x0 0xe0000>;
+			no-map;
+		};
+		/*
+		 * ramoops (rp4pro): own carve-out in the middle of rank 1,
+		 * away from LK's mblocks, the kedump/fastboot buffer at
+		 * 0x49100000, GZ's RKP window at 0xd0000000 and the DRAMC
+		 * calibration pages at the rank ends.  Attached from the
+		 * cmdline (ramoops.mem_address=0x200000000, same sizes as
+		 * before); no "ramoops" node so the two cannot disagree.
+		 */
+		rp4pro-ramoops@200000000 {
+			reg = <0x2 0x0 0x0 0x100000>;
 			no-map;
 		};
 		mblock-15-minirdump@48170000 {
