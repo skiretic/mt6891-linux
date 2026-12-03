@@ -1,0 +1,10 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/*
+ * Retroid Pocket 4 Pro, image 11: the image 10 tree (display stage B + GPU
+ * stage 2, mt6893-retroid-rp4pro-drm-gpu.dts) plus audio stage 1
+ * (mt6893-retroid-rp4pro-audio.dtsi: SCPSYS audio MTCMOS, MT6359 codec and
+ * ACCDET, 2x AW87390 on i2c7, MTKAIF pads, the rp4pro sound card).
+ */
+
+#include "mt6893-retroid-rp4pro-drm-gpu.dts"
+#include "mt6893-retroid-rp4pro-audio.dtsi"
