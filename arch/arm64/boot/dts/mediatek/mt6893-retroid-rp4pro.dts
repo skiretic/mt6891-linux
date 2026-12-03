@@ -767,6 +767,33 @@
 &mcusysoff { compatible = "mediatek,idle-state", "arm,idle-state"; linux,cpuidle-default-off; linux,s2idle-state; };
 &s2idle { compatible = "mediatek,idle-state", "arm,idle-state"; linux,cpuidle-default-off; linux,s2idle-state; };
 
+/*
+ * SoC system timer (SYST compare at 0x10017040) as the tick broadcast
+ * clockevent, as stock (live.dts systimer@10017000: "mediatek,mt6893-timer",
+ * "mediatek,mt6765-timer", 13 MHz clk13m; /proc/interrupts shows it busy)
+ * and as upstream mt8192/mt8195.  The dtsi copy only said
+ * "mediatek,sys_timer" (no driver) with a wrong clock (CLK_TOP 148 =
+ * spmi_mst_sel), so the only broadcast was the hrtimer one, whose owner CPU
+ * never enters a local-timer-stop state: at runtime mcusysoff/s2idle could
+ * never be reached.  This is also the SPM "SYS_TIMER" wake event.  Only
+ * programmed while a CPU sits in a local-timer-stop state (all disabled by
+ * default), shut down otherwise.  research/suspend.md s8.
+ */
+/ {
+	rp4_clk13m: rp4-clk13m {
+		compatible = "fixed-clock";
+		#clock-cells = <0>;
+		clock-frequency = <13000000>;
+		clock-output-names = "clk13m";
+	};
+};
+
+&{/sys_timer@10017000} {
+	compatible = "mediatek,mt6893-timer", "mediatek,mt6765-timer";
+	/delete-property/ reg-names;
+	clocks = <&rp4_clk13m>;
+};
+
 /* Wi-Fi / BT (consys + wifi + carve-outs); inert unless rp4pro_wifi.config */
 #include "mt6893-retroid-rp4pro-wifi.dtsi"
 
