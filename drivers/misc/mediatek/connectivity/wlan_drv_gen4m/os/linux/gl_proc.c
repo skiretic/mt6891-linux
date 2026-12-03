@@ -942,6 +942,22 @@ static ssize_t procCountryRead(struct file *filp, char __user *buf,
 
 	country = rlmDomainGetCountryCode();
 
+	/*
+	 * rp4pro: rlmDomainGetCountryCode() is the single-SKU state
+	 * (g_mtk_regd_control.alpha2), which only the single-SKU path updates.
+	 * The RP4 firmware does not report TAG_CAP_SINGLE_SKU, so the driver
+	 * runs the legacy domain table keyed by rWifiVar.u2CountryCode (set by
+	 * wifi.cfg "Country" and by writes here) and the old read-back stayed
+	 * at "00" (12336) whatever was set.  Report u2CountryCode instead, in
+	 * the same encoding ('U' | 'S' << 8 = 21333).
+	 */
+	if (!regd_is_single_sku_en() && g_prGlueInfo_proc &&
+	    g_prGlueInfo_proc->prAdapter) {
+		uint16_t cc = g_prGlueInfo_proc->prAdapter->rWifiVar.u2CountryCode;
+
+		country = ((cc >> 8) & 0xff) | ((cc & 0xff) << 8);
+	}
+
 	kalMemZero(g_aucProcBuf, sizeof(g_aucProcBuf));
 	if (country)
 		kalSnprintf(g_aucProcBuf, sizeof(g_aucProcBuf),
@@ -949,6 +965,11 @@ static ssize_t procCountryRead(struct file *filp, char __user *buf,
 	else
 		kalSnprintf(g_aucProcBuf, sizeof(g_aucProcBuf),
 			"Current Country Code: NULL\n");
+	kalSnprintf(g_aucProcBuf + kalStrLen(g_aucProcBuf),
+		sizeof(g_aucProcBuf) - kalStrLen(g_aucProcBuf),
+		"Regulatory mode: %s\n", regd_is_single_sku_en() ?
+		"single SKU (local regdomain DB)" :
+		"legacy domain table (fw single SKU off)");
 
 	u4CopySize = kalStrLen(g_aucProcBuf);
 	if (copy_to_user(buf, g_aucProcBuf, u4CopySize)) {

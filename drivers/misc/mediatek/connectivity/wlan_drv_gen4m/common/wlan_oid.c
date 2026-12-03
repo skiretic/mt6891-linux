@@ -12248,6 +12248,8 @@ wlanoidSetCountryCode(IN struct ADAPTER *prAdapter,
 
 	prAdapter->rWifiVar.u2CountryCode =
 		(((uint16_t) pucCountry[0]) << 8) | ((uint16_t) pucCountry[1]);
+	pr_info("RP4-REG: set country %c%c (legacy domain table)\n",
+		pucCountry[0], pucCountry[1]);
 
 	/* Force to re-search country code in regulatory domains */
 	prAdapter->prDomainInfo = NULL;
