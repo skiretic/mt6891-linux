@@ -549,3 +549,10 @@
 
 /* thermal: hot 95 C / critical 110 C on the CPU LVTS zones */
 #include "mt6893-retroid-rp4pro-thermal.dtsi"
+
+/*
+ * fan: GPIO18 power + PWM_1 on GPIO148, active trips 50/60/70 C.
+ * Fallback without the PWM block: include mt6893-retroid-rp4pro-fan-gpio.dtsi
+ * here instead (GPIO18 on/off, GPIO148 held high).
+ */
+#include "mt6893-retroid-rp4pro-fan-pwm.dtsi"
