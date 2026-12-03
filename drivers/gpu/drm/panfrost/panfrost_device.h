@@ -206,6 +206,9 @@ struct panfrost_mmu {
 		u64 memattr;
 		u64 transcfg;
 	} cfg;
+	/* rp4pro diagnostics: who opened this context */
+	char owner_comm[TASK_COMM_LEN];
+	pid_t owner_tgid;
 };
 
 struct panfrost_engine_usage {

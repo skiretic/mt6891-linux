@@ -832,6 +832,8 @@ struct panfrost_mmu *panfrost_mmu_ctx_create(struct panfrost_device *pfdev)
 
 	mmu->pfdev = pfdev;
 	spin_lock_init(&mmu->mm_lock);
+	get_task_comm(mmu->owner_comm, current->group_leader);
+	mmu->owner_tgid = current->tgid;
 
 	/* 4G enough for now. can be 48-bit */
 	drm_mm_init(&mmu->mm, SZ_32M >> PAGE_SHIFT, (SZ_4G - SZ_32M) >> PAGE_SHIFT);
@@ -938,6 +940,30 @@ static irqreturn_t panfrost_mmu_irq_handler_thread(int irq, void *data)
 			ret = panfrost_mmu_map_fault_addr(pfdev, as, addr);
 
 		if (ret) {
+			struct panfrost_mmu *fmmu, *owner = NULL;
+			phys_addr_t cpu_pa = 0;
+
+			/* rp4pro: name the client and say whether the CPU-side
+			 * page table maps the address: a translation fault on a
+			 * mapped VA means the GPU walked a stale/misread table. */
+			spin_lock(&pfdev->as_lock);
+			list_for_each_entry(fmmu, &pfdev->as_lru_list, list) {
+				if (fmmu->as == as) {
+					owner = fmmu;
+					break;
+				}
+			}
+			if (owner)
+				cpu_pa = owner->pgtbl_ops->iova_to_phys(owner->pgtbl_ops, addr);
+			dev_err(pfdev->base.dev,
+				"fault AS%d VA 0x%llx status 0x%x: owner %s[%d], CPU page table %s (pa 0x%llx), %s page tables\n",
+				as, addr, fault_status,
+				owner ? owner->owner_comm : "?", owner ? owner->owner_tgid : -1,
+				cpu_pa ? "MAPS it" : "has no entry", (u64)cpu_pa,
+				owner ? (owner->cfg.transcfg & 0xf) == AS_TRANSCFG_ADRMODE_LEGACY ?
+					"legacy" : "AArch64" : "?");
+			spin_unlock(&pfdev->as_lock);
+
 			/* terminal fault, print info about the fault */
 			dev_err(pfdev->base.dev,
 				"Unhandled Page fault in AS%d at VA 0x%016llX\n"

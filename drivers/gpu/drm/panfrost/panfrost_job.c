@@ -820,7 +820,7 @@ static enum drm_gpu_sched_stat panfrost_job_timedout(struct drm_sched_job
 		int as = job->mmu ? job->mmu->as : -1;
 
 		dev_err(pfdev->base.dev,
-			"timeout state: gpu_status=0x%x gpu_rawstat=0x%x shader_ready=0x%x tiler_ready=0x%x l2_ready=0x%x shader_pwrtrans=0x%x mmu_rawstat=0x%x as=%d as_status=0x%x as_faultstatus=0x%x clk=%lu rpm_usage=%d",
+			"timeout state: gpu_status=0x%x gpu_rawstat=0x%x shader_ready=0x%x tiler_ready=0x%x l2_ready=0x%x shader_pwrtrans=0x%x mmu_rawstat=0x%x as=%d as_status=0x%x as_faultstatus=0x%x clk=%lu rpm_usage=%d owner=%s[%d]",
 			gpu_read(pfdev, GPU_STATUS),
 			gpu_read(pfdev, GPU_INT_RAWSTAT),
 			gpu_read(pfdev, SHADER_READY_LO),
@@ -832,7 +832,9 @@ static enum drm_gpu_sched_stat panfrost_job_timedout(struct drm_sched_job
 			as >= 0 ? gpu_read(pfdev, AS_STATUS(as)) : 0,
 			as >= 0 ? gpu_read(pfdev, AS_FAULTSTATUS(as)) : 0,
 			pfdev->clock ? clk_get_rate(pfdev->clock) : 0,
-			atomic_read(&pfdev->base.dev->power.usage_count));
+			atomic_read(&pfdev->base.dev->power.usage_count),
+			job->mmu ? job->mmu->owner_comm : "?",
+			job->mmu ? job->mmu->owner_tgid : -1);
 	}
 
 	panfrost_core_dump(job);
