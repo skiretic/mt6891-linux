@@ -839,13 +839,73 @@ static void chopin_l2_slow_end(struct panfrost_device *pfdev, bool parked)
 		mutex_unlock(&df->lock);
 }
 
+/*
+ * GPU2017-1336, WA3 variant without the 26 MHz park (rp4pro image 17g):
+ * when the mfgpll runs above l2_pwr_max_mhz, retune it to that rate (an OPP
+ * rate, e.g. 350) through the same park/relock path devfreq uses, do the
+ * L2 power transition (soft reset + power-on at resume/reset, power-off at
+ * runtime suspend), then retune back.  The voltage stays at the current OPP
+ * (higher than the low rate needs).  Under the devfreq lock so devfreq
+ * cannot retune in between.  Does nothing while the GPU already runs at or
+ * below the limit (boot/probe at 350 MHz), so it cannot repeat the probe
+ * freeze of l2_slow_pwr.  0 = off.  l2_pwr_count counts the retunes.
+ */
+static unsigned int panfrost_l2_pwr_max_mhz;
+module_param_named(l2_pwr_max_mhz, panfrost_l2_pwr_max_mhz, uint, 0644);
+MODULE_PARM_DESC(l2_pwr_max_mhz, "MT6893: run L2 power transitions at most at this GPU clock (MHz, an OPP rate such as 350; retunes mfgpll around them; 0 = off)");
+static int panfrost_l2_pwr_count;
+module_param_named(l2_pwr_count, panfrost_l2_pwr_count, int, 0444);
+MODULE_PARM_DESC(l2_pwr_count, "Number of L2 power transitions run at the l2_pwr_max_mhz rate (read-only)");
+
+/* Returns the rate to restore (Hz), 0 if nothing was changed. */
+static unsigned long chopin_l2_lowrate_begin(struct panfrost_device *pfdev)
+{
+	unsigned long max = (unsigned long)READ_ONCE(panfrost_l2_pwr_max_mhz) * 1000000UL;
+	struct devfreq *df = pfdev->pfdevfreq.devfreq;
+	unsigned long cur;
+
+	if (!max || READ_ONCE(panfrost_l2_slow_pwr) ||
+	    !panfrost_mt6893_can_set_rate(pfdev))
+		return 0;
+	if (df)
+		mutex_lock(&df->lock);
+	cur = panfrost_mt6893_pll_rate(pfdev);
+	if (!cur || cur <= max + 1000000UL ||
+	    panfrost_mt6893_set_rate(pfdev, max)) {
+		if (df)
+			mutex_unlock(&df->lock);
+		return 0;
+	}
+	panfrost_l2_pwr_count++;
+	if (panfrost_l2_pwr_count == 1)
+		dev_info(pfdev->base.dev,
+			 "L2 power transitions now at %lu Hz (core was %lu Hz)\n",
+			 clk_get_rate(pfdev->clock), cur);
+	return cur;
+}
+
+static void chopin_l2_lowrate_end(struct panfrost_device *pfdev,
+				  unsigned long saved)
+{
+	struct devfreq *df = pfdev->pfdevfreq.devfreq;
+
+	if (!saved)
+		return;
+	if (panfrost_mt6893_set_rate(pfdev, saved))
+		dev_err(pfdev->base.dev, "cannot return the GPU clock to %lu Hz\n", saved);
+	if (df)
+		mutex_unlock(&df->lock);
+}
+
 void panfrost_device_reset(struct panfrost_device *pfdev, bool enable_job_int)
 {
 	bool parked = chopin_l2_slow_begin(pfdev);
+	unsigned long saved = chopin_l2_lowrate_begin(pfdev);
 
 	panfrost_gpu_soft_reset(pfdev);
 
 	panfrost_gpu_power_on(pfdev);
+	chopin_l2_lowrate_end(pfdev, saved);
 	chopin_l2_slow_end(pfdev, parked);
 	panfrost_mmu_reset(pfdev);
 
@@ -907,8 +967,10 @@ static int panfrost_device_runtime_suspend(struct device *dev)
 	panfrost_gpu_suspend_irq(pfdev);
 	{
 		bool parked = chopin_l2_slow_begin(pfdev);
+		unsigned long saved = chopin_l2_lowrate_begin(pfdev);
 
 		panfrost_gpu_power_off(pfdev);
+		chopin_l2_lowrate_end(pfdev, saved);
 		chopin_l2_slow_end(pfdev, parked);
 	}
 
