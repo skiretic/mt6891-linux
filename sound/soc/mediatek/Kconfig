@@ -310,6 +310,21 @@ config SND_SOC_MT6893_MT6359
 	  Select Y if you have such device.
 	  If unsure select "N".
 
+config SND_SOC_MT6893_RP4PRO
+	tristate "ASoC Audio driver for the Retroid Pocket 4 Pro (MT6893, MT6359, AW87390)"
+	depends on I2C
+	depends on SND_SOC_MT8192 && MTK_PMIC_WRAP
+	select SND_SOC_MT6359
+	select SND_SOC_MT6359_ACCDET
+	select SND_SOC_AW87390
+	help
+	  This adds the ASoC machine driver for the Retroid Pocket 4 Pro
+	  (MT6893): headphones and the line output on the MT6359 PMIC codec,
+	  with the line output driving two Awinic AW87390 analog speaker
+	  amplifiers, and MT6359 ACCDET headset detection.
+	  Select Y if you have such device.
+	  If unsure select "N".
+
 config SND_SOC_MT8192_MT6359_RT1015_RT5682
 	tristate "ASoC Audio driver for MT8192 with MT6359 RT1015 RT5682 codec"
 	depends on I2C && GPIOLIB
