@@ -129,13 +129,14 @@
 /*
  * Retroid Pocket 4 Pro: LK scans one of two 750x1334 BGRA buffers with a
  * 3072-byte pitch out of OVL "module 1" layer 0 (expdb LK log):
- *   0x7eb90000 - every fastboot-mode session (mt_disp_update: 0x7eb90000),
- *                so the likely live buffer after "fastboot boot";
- *   0x7e3b0000 - normal boot, after mt_disp_show_boot_logo.
- * Green stripes = 0x7eb90000 is live, red = 0x7e3b0000 is live.
+ *   0x7e3b0000 - normal boot from a boot partition, after
+ *                mt_disp_show_boot_logo (the only path that reaches the
+ *                kernel: this LK panics on "fastboot boot");
+ *   0x7eb90000 - fastboot-mode screen.
+ * Green stripes = 0x7e3b0000 is live, red = 0x7eb90000 is live.
  */
-#define BC_FB0		0x7eb90000
-#define BC_FB1		0x7e3b0000
+#define BC_FB0		0x7e3b0000
+#define BC_FB1		0x7eb90000
 #define BC_FB_STRIDE	3072
 #else
 #define BC_FB0		0x78e0c000

@@ -206,7 +206,7 @@ config MT6893_EMBEDDED_DTB_RP4PRO
 	  Embed mt6893-retroid-rp4pro.dts.  This also moves the boot-progress
 	  stripes of head.S and the log_store console from chopin's
 	  framebuffer candidates to the RP4 Pro's two LK buffers
-	  (0x7eb90000 and 0x7e3b0000, 3072-byte stride).
+	  (0x7e3b0000 and 0x7eb90000, 3072-byte stride).
 
 endchoice
 

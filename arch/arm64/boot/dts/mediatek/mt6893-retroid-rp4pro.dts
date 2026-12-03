@@ -49,17 +49,17 @@
 		/*
 		 * LK's boot framebuffer.  OVL "module 1" layer 0 scans a
 		 * 750x1334 eBGRA8888 buffer with pitch 3072 (expdb LK log).
-		 * In fastboot mode LK draws into 0x7eb90000 (every fastboot
-		 * session logs "mt_disp_update: 0x7eb90000"); a normal boot
-		 * switches to 0x7e3b0000 at mt_disp_show_boot_logo.  This
-		 * board boots via "fastboot boot", so fbcon goes to 0x7eb90000
-		 * and drivers/misc/mtk-logstore-console.c mirrors it into
-		 * 0x7e3b0000 every 2 s.  BGRA in memory = a8r8g8b8 (simplefb
-		 * sets alpha to 0xff in its palette).
+		 * A normal boot from a boot partition switches to 0x7e3b0000 at
+		 * mt_disp_show_boot_logo; that is the only path into the kernel
+		 * (this LK panics on "fastboot boot": run 1, first-boot.md).
+		 * The fastboot screen lives in 0x7eb90000;
+		 * drivers/misc/mtk-logstore-console.c mirrors 0x7e3b0000 into
+		 * it every 2 s.  BGRA in memory = a8r8g8b8 (simplefb sets alpha
+		 * to 0xff in its palette).
 		 */
-		framebuffer@7eb90000 {
+		framebuffer@7e3b0000 {
 			compatible = "simple-framebuffer";
-			reg = <0x0 0x7eb90000 0x0 0x3e9000>;	/* 3072 * 1334 */
+			reg = <0x0 0x7e3b0000 0x0 0x3e9000>;	/* 3072 * 1334 */
 			width = <750>;
 			height = <1334>;
 			stride = <3072>;
