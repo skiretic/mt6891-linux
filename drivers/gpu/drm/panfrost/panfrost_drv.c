@@ -1148,6 +1148,10 @@ static const struct panfrost_compatible mediatek_mt8188_data = {
 static const struct panfrost_compatible mediatek_mt6893_data = {
 	.num_supplies = 0,
 	.num_pm_domains = 0,
+	/* The vendor kbase (r32p1) only drives this G77 with AArch64 page
+	 * tables; the legacy Mali LPAE format faulted under load here as it
+	 * did on MT8188/MT8192. panfrost.legacy_pgtable=1 brings it back. */
+	.gpu_quirks = BIT(GPU_QUIRK_FORCE_AARCH64_PGTABLE),
 };
 
 static const struct panfrost_compatible mediatek_mt8192_data = {

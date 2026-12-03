@@ -24,6 +24,15 @@
 #include "panfrost_features.h"
 #include "panfrost_regs.h"
 
+/*
+ * Diagnostic switch (rp4pro): use the legacy Mali LPAE page table format even
+ * on GPUs whose compatible forces AARCH64_4K.  Read when a DRM file opens, so
+ * it can be flipped at runtime and applies to clients started afterwards.
+ */
+static bool panfrost_legacy_pgtable;
+module_param_named(legacy_pgtable, panfrost_legacy_pgtable, bool, 0644);
+MODULE_PARM_DESC(legacy_pgtable, "Use the legacy Mali LPAE page table format for new contexts even where AARCH64_4K is forced (diagnostic)");
+
 #define mmu_write(dev, reg, data) writel(data, dev->iomem + reg)
 #define mmu_read(dev, reg) readl(dev->iomem + reg)
 
@@ -783,7 +792,8 @@ struct panfrost_mmu *panfrost_mmu_ctx_create(struct panfrost_device *pfdev)
 	enum io_pgtable_fmt fmt;
 	int ret;
 
-	if (pfdev->comp->gpu_quirks & BIT(GPU_QUIRK_FORCE_AARCH64_PGTABLE)) {
+	if ((pfdev->comp->gpu_quirks & BIT(GPU_QUIRK_FORCE_AARCH64_PGTABLE)) &&
+	    !READ_ONCE(panfrost_legacy_pgtable)) {
 		if (!panfrost_has_hw_feature(pfdev, HW_FEATURE_AARCH64_MMU)) {
 			dev_err_once(pfdev->base.dev,
 				     "AARCH64_4K page table not supported\n");
@@ -792,6 +802,16 @@ struct panfrost_mmu *panfrost_mmu_ctx_create(struct panfrost_device *pfdev)
 		fmt = ARM_64_LPAE_S1;
 	} else {
 		fmt = ARM_MALI_LPAE;
+	}
+
+	{
+		static int last_fmt = -1;
+
+		if (READ_ONCE(last_fmt) != fmt) {
+			WRITE_ONCE(last_fmt, fmt);
+			dev_info(pfdev->base.dev, "new contexts use %s page tables\n",
+				 fmt == ARM_64_LPAE_S1 ? "AArch64 4K" : "legacy Mali LPAE");
+		}
 	}
 
 	mmu = kzalloc_obj(*mmu);
