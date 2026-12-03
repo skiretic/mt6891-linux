@@ -115,6 +115,16 @@ static int cst3xx_i2c_write(struct i2c_client *client,
 	return ret < 0 ? ret : -EIO;
 }
 
+/*
+ * Register read as the vendor driver does it: the 16-bit register pointer
+ * goes out in its own write transfer (with a STOP), then the data comes back
+ * in a separate read transfer, each tried twice.  At least one cst3xx part
+ * (Retroid Pocket 4 Pro, chip type 0x94) NAKs the combined write + repeated
+ * START read that a single i2c_transfer() with two messages produces, while
+ * it answers the split sequence; the vendor driver never uses a repeated
+ * START.  The bus is locked over both transfers so nothing else can move the
+ * pointer in between.
+ */
 static int cst3xx_i2c_read_register(struct i2c_client *client, u16 reg,
 				    u8 *val, u16 len)
 {
@@ -133,16 +143,28 @@ static int cst3xx_i2c_read_register(struct i2c_client *client, u16 reg,
 			.buf = val,
 		}
 	};
-	int err;
-	int ret;
+	int err = 0;
+	int ret = 0;
+	int i, try;
 
-	ret = i2c_transfer(client->adapter, msgs, ARRAY_SIZE(msgs));
-	if (ret == ARRAY_SIZE(msgs))
-		return 0;
+	i2c_lock_bus(client->adapter, I2C_LOCK_SEGMENT);
+	for (i = 0; i < ARRAY_SIZE(msgs); i++) {
+		for (try = 0; try < 2; try++) {
+			ret = __i2c_transfer(client->adapter, &msgs[i], 1);
+			if (ret == 1)
+				break;
+		}
+		if (ret != 1) {
+			err = ret < 0 ? ret : -EIO;
+			break;
+		}
+	}
+	i2c_unlock_bus(client->adapter, I2C_LOCK_SEGMENT);
 
-	err = ret < 0 ? ret : -EIO;
-	dev_err(&client->dev, "Error reading %d bytes from 0x%04x: %d (%d)\n",
-		len, reg, err, ret);
+	if (err)
+		dev_err(&client->dev,
+			"Error reading %d bytes from 0x%04x: %d (%s)\n",
+			len, reg, err, i ? "data" : "register pointer");
 
 	return err;
 }
