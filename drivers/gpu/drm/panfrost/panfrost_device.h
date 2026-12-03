@@ -168,7 +168,13 @@ struct panfrost_device {
 		struct work_struct work;
 		struct rw_semaphore lock;
 		atomic_t pending;
+		/* rp4pro: consecutive resets whose soft reset timed out */
+		atomic_t failed;
 	} reset;
+
+	/* rp4pro: set when resets stop recovering the GPU (bus stuck);
+	 * jobs are failed and MMU waits skipped until the module reloads. */
+	bool wedged;
 
 	struct mutex shrinker_lock;
 	struct list_head shrinker_list;
@@ -346,9 +352,14 @@ const char *panfrost_exception_name(u32 exception_code);
 bool panfrost_exception_needs_reset(const struct panfrost_device *pfdev,
 				    u32 exception_code);
 
+void panfrost_device_dump_wedge_state(struct panfrost_device *pfdev,
+				      const char *why);
+
 static inline void
 panfrost_device_schedule_reset(struct panfrost_device *pfdev)
 {
+	if (READ_ONCE(pfdev->wedged))
+		return;
 	atomic_set(&pfdev->reset.pending, 1);
 	queue_work(pfdev->reset.wq, &pfdev->reset.work);
 }

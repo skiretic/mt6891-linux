@@ -73,8 +73,21 @@ int panfrost_gpu_soft_reset(struct panfrost_device *pfdev)
 	ret = readl_relaxed_poll_timeout(pfdev->iomem + GPU_INT_RAWSTAT,
 		val, val & GPU_IRQ_RESET_COMPLETED, 10, 10000);
 
+	if (!ret)
+		atomic_set(&pfdev->reset.failed, 0);
+
 	if (ret) {
-		dev_err(pfdev->base.dev, "gpu soft reset timed out, attempting hard reset\n");
+		int n = atomic_inc_return(&pfdev->reset.failed);
+
+		dev_err(pfdev->base.dev, "gpu soft reset timed out (%d in a row), attempting hard reset\n", n);
+		if (n == 1)
+			panfrost_device_dump_wedge_state(pfdev, "first soft reset timeout");
+		if (n >= 3 && !pfdev->wedged) {
+			panfrost_device_dump_wedge_state(pfdev, "3 soft reset timeouts in a row");
+			WRITE_ONCE(pfdev->wedged, true);
+			dev_err(pfdev->base.dev,
+				"GPU WEDGED: AXI side does not drain, failing all GPU work until reboot\n");
+		}
 
 		gpu_write(pfdev, GPU_CMD, GPU_CMD_HARD_RESET);
 		ret = readl_relaxed_poll_timeout(pfdev->iomem + GPU_INT_RAWSTAT, val,

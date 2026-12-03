@@ -83,15 +83,27 @@ static int wait_ready(struct panfrost_device *pfdev, u32 as_nr)
 	int ret;
 	u32 val;
 
+	/* rp4pro: once wedged, do not spin 100 ms per MMU command under
+	 * as_lock (the storm of those starved the CPUs in run 13). */
+	if (READ_ONCE(pfdev->wedged))
+		return -EIO;
+
 	/* Wait for the MMU status to indicate there is no active command, in
 	 * case one is pending. */
 	ret = readl_relaxed_poll_timeout_atomic(pfdev->iomem + AS_STATUS(as_nr),
 		val, !(val & AS_STATUS_AS_ACTIVE), 10, 100000);
 
 	if (ret) {
+		static bool dumped;
+
 		/* The GPU hung, let's trigger a reset */
 		panfrost_device_schedule_reset(pfdev);
-		dev_err(pfdev->base.dev, "AS_ACTIVE bit stuck\n");
+		dev_err(pfdev->base.dev, "AS_ACTIVE bit stuck (AS%u status 0x%x)\n",
+			as_nr, val);
+		if (!dumped) {
+			dumped = true;
+			panfrost_device_dump_wedge_state(pfdev, "first AS_ACTIVE stuck");
+		}
 	}
 
 	return ret;
