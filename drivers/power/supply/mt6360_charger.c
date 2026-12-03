@@ -837,13 +837,15 @@ static const struct of_device_id __maybe_unused mt6360_charger_of_id[] = {
 	{ .compatible = "mediatek,mt6360-chg", },
 	{},
 };
-MODULE_DEVICE_TABLE(of, mt6360_charger_of_id);
+/* rp4pro bring-up: no modalias, loaded by hand (rp4pro_usb.config) */
+/* MODULE_DEVICE_TABLE(of, mt6360_charger_of_id); */
 
 static const struct platform_device_id mt6360_charger_id[] = {
 	{ .name = "mt6360-chg" },
 	{ }
 };
-MODULE_DEVICE_TABLE(platform, mt6360_charger_id);
+/* rp4pro bring-up: no modalias, loaded by hand (rp4pro_usb.config) */
+/* MODULE_DEVICE_TABLE(platform, mt6360_charger_id); */
 
 static struct platform_driver mt6360_charger_driver = {
 	.driver = {
