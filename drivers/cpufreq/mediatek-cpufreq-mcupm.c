@@ -20,8 +20,8 @@
  * Bring-up safety:
  *  - mode=0 (default): map, log CSRAM and the mailbox status, read the rails,
  *    register nothing, send nothing.
- *  - mode=1: refuse unless the rails and the OPP table are inside the vendor
- *    limits; liveness ping on the platform channel (the stock "mcupm_alive"
+ *  - mode=1: refuse unless the rails are in the state the stock kernel hands
+ *    the firmware and the OPP table is inside the vendor limits; liveness ping on the platform channel (the stock "mcupm_alive"
  *    query, cmd 0xDEAD); then the stock sequence.  Every IPI must be acked
  *    within 2 s.  Any failure before IPI_DVFS_INIT leaves the CPUs exactly as
  *    LK left them (the firmware has not taken over); a failure after it marks
@@ -122,9 +122,19 @@ enum {
 /* vendor mach/mt6893/mtk_cpufreq_platform.h, 10 uV units */
 #define MIN_VPROC_VOLT		60000
 #define MAX_VPROC_VOLT		112000
-#define MIN_VSRAM_VOLT		85000
 #define MAX_VSRAM_VOLT		112000
 #define MAX_DIFF_VSRAM_VPROC	25000
+/*
+ * Lowest VSRAM_PROC the stock MCUPM setup is seen with.  The vendor
+ * MIN_VSRAM_VOLT (850 mV) only clamps the AP-side voltage stepping
+ * (mtk_cpufreq_main.c set_cur_volt_wrapper), which is compiled out with
+ * CONFIG_HYBRID_CPU_DVFS (MCUPM owns the rails).  On this board the
+ * preloader leaves vproc1 650 mV / vsram_proc1 750 mV ("vproc/vsram run as hw
+ * default", expdb), the stock kernel passes those to IPI_INIT_VOLT_SETTING,
+ * and stock Android runs with vsram_proc1 750 mV at vproc1 618.75 mV.
+ * 750 mV = vendor VBOOT_VOLT / eem VBOOT_PMIC_VAL.
+ */
+#define MIN_VSRAM_BOOT_VOLT	75000
 
 /*
  * FY_26G26G, the table the stock kernel selects for CPU level 0 (efuse
@@ -341,7 +351,13 @@ static int mcupm_read_rails(struct mcupm_cpufreq *m)
 	return 0;
 }
 
-/* vendor limits (mt6893 platform.h) and the stock vsram/vproc relation */
+/*
+ * The rails must look like what the stock kernel hands MCUPM at
+ * IPI_INIT_VOLT_SETTING: vproc inside the vendor range, vsram between the
+ * boot floor (750 mV) and the vendor maximum, LDO settled (running selector
+ * = requested selector), vproc <= vsram <= vproc + 250 mV.  Linux writes no
+ * rail either way; these are the values the firmware starts from.
+ */
 static bool rails_sane(struct mcupm_cpufreq *m)
 {
 	bool ok = true;
@@ -355,11 +371,16 @@ static bool rails_sane(struct mcupm_cpufreq *m)
 				p * 10, MIN_VPROC_VOLT * 10, MAX_VPROC_VOLT * 10);
 			ok = false;
 		}
-		if (s < MIN_VSRAM_VOLT || s > MAX_VSRAM_VOLT ||
-		    r < MIN_VSRAM_VOLT || r > MAX_VSRAM_VOLT) {
+		if (s < MIN_VSRAM_BOOT_VOLT || s > MAX_VSRAM_VOLT ||
+		    r < MIN_VSRAM_BOOT_VOLT || r > MAX_VSRAM_VOLT) {
 			dev_err(m->dev, "vsram%d %u uV (rg %u) outside %u..%u\n",
-				i + 1, s * 10, r * 10, MIN_VSRAM_VOLT * 10,
+				i + 1, s * 10, r * 10, MIN_VSRAM_BOOT_VOLT * 10,
 				MAX_VSRAM_VOLT * 10);
+			ok = false;
+		}
+		if (s != r) {
+			dev_err(m->dev, "vsram%d running %u uV but set to %u uV (not settled)\n",
+				i + 1, s * 10, r * 10);
 			ok = false;
 		}
 		if (s < p || s - p > MAX_DIFF_VSRAM_VPROC) {
