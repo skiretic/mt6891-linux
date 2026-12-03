@@ -32,7 +32,7 @@ ccflags-y += -I$(BTIF_SRC)/common/inc
 ccflags-y += -I$(MODULE_SRC)/include
 ccflags-y += -I$(MODULE_SRC)/include/btif
 
-obj-$(CONFIG_MTK_BTIF) += bt_drv_$(BT_PLATFORM).o
+obj-$(CONFIG_MTK_COMBO_BT) += bt_drv_$(BT_PLATFORM).o
 
 bt_drv_$(BT_PLATFORM)-y := \
 btmtk_dbg.o \

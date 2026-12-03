@@ -21,7 +21,9 @@ ccflags-y += -D MTK_CONNINFRA_CLOCK_BUFFER_API_AVAILABLE=0
 ccflags-y += -DCONFIG_MTK_CONNSYS_DEDICATED_LOG_PATH
 # Mainline built-in mode: auto-start all connectivity sub-drivers from
 # conninfra after the consys platform device has probed.
+ifeq ($(CONFIG_MTK_COMBO),y)
 ccflags-y += -DMTK_WCN_REMOVE_KERNEL_MODULE
+endif
 
 ccflags-y += -I$(srctree)/drivers/misc/mediatek/include
 ccflags-y += -I$(srctree)/drivers/misc/mediatek/include/mt-plat
@@ -56,8 +58,7 @@ $(warning $(MODULE_NAME) build-in boot.img)
 obj-y += $(MODULE_NAME).o
 PATH_TO_CONNINFRA_DRV := $(src)
 else
-$(warning $(MODULE_NAME) is kernel module)
-obj-y += $(MODULE_NAME).o
+obj-$(CONFIG_MTK_COMBO) += $(MODULE_NAME).o
 PATH_TO_CONNINFRA_DRV := $(KO_CODE_PATH)
 endif
 

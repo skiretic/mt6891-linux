@@ -2529,6 +2529,17 @@ extern int mtk_wcn_wlan_func_ctrl(enum xaga_wlan_opid opId);
 
 static struct delayed_work wlan_nvram_defer_work;
 static struct device *wlan_nvram_dev;
+
+/*
+ * rp4pro: power on as soon as the driver is initialised (the chopin
+ * behaviour).  With autopower=0 the driver only registers; Wi-Fi is powered
+ * by `echo 1 > /dev/wmtWifi` (and off by `echo 0`), as Android's
+ * wlan_assistant does.  Only meaningful for the module build, where loading
+ * the module is already the explicit request.
+ */
+static bool wlan_autopower = true;
+module_param_named(autopower, wlan_autopower, bool, 0444);
+MODULE_PARM_DESC(autopower, "power Wi-Fi on at load (1) or wait for /dev/wmtWifi (0)");
 #define CHOPIN_NVRAM_RETRY_MS 500
 /* chopin: 60 x 500ms = 30s.  Long enough for a root filesystem to show up
  * with the blob, short enough that a system without WiFi firmware stops
@@ -6085,7 +6096,11 @@ static int initWlan(void)
 	 */
 	INIT_DELAYED_WORK(&wlan_nvram_defer_work, wlan_nvram_deferred_poweron);
 
-	if (wlanNvramGetState() == NVRAM_STATE_READY) {
+	if (!wlan_autopower) {
+		pr_info("CHOPIN-NVRAM: autopower=0, NVRAM %s; waiting for /dev/wmtWifi\n",
+			wlanNvramGetState() == NVRAM_STATE_READY ?
+			"ready" : "NOT loaded");
+	} else if (wlanNvramGetState() == NVRAM_STATE_READY) {
 		/* Blob was available at probe time: power on immediately. */
 		pr_info("CHOPIN-NVRAM: ready, powering on WiFi\n");
 		wlan_power_on_or_retry();
@@ -6116,7 +6131,19 @@ static void exitWlan(void)
 	uint32_t u4Idx = 0;
 	struct GLUE_INFO *prGlueInfo = NULL;
 	struct wiphy *wiphy = NULL;
+#endif
 
+	/*
+	 * rp4pro (module build): stop the deferred NVRAM/power-on work and
+	 * power Wi-Fi off through the wmt_chrdev_wifi thread (wlanRemove +
+	 * conninfra power-off, the /dev/wmtWifi "0" path) before the bus
+	 * driver and the wiphy go away.  "already off" is harmless.
+	 */
+	cancel_delayed_work_sync(&wlan_nvram_defer_work);
+	pr_info("CHOPIN-NVRAM: exit, powering off WiFi\n");
+	mtk_wcn_wlan_func_ctrl(CHOPIN_WLAN_OPID_FUNC_OFF);
+
+#if CFG_SUPPORT_PERSIST_NETDEV
 	wiphy = wlanGetWiphy();
 	WIPHY_PRIV(wiphy, prGlueInfo);
 
