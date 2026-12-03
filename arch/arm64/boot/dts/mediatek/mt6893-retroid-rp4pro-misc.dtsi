@@ -55,3 +55,23 @@
 		retroid,discharge-offset-microvolt = <50000>;
 	};
 };
+
+/*
+ * Vibration motor on the MT6359 VIBR LDO (stock live.dts regulator_vibrator:
+ * vib-supply = VIBR, driver "regulator-vibrator", Android LED-class
+ * /sys/class/leds/vibrator).  Stock strength steps (RP3Settings
+ * VibrateStrengthTrigger, file .../leds/vibrator/volt): 1200 / 1800 / 2800 /
+ * 3300 mV, i.e. the whole VIBR range.  Mainline regulator-haptic maps the
+ * force-feedback rumble magnitude linearly onto min..max and asks for
+ * [v, max]; the LDO picks the next step of 1.2/1.3/1.5/1.8/2.0/2.7/2.8/3.0/
+ * 3.3 V.  max must itself be a VIBR step, or full strength fails.
+ * The LDO is off until an effect plays (regulator taken exclusively).
+ */
+/ {
+	vibrator {
+		compatible = "regulator-haptic";
+		haptic-supply = <&mt_pmic_vibr_ldo_reg>;
+		min-microvolt = <1200000>;
+		max-microvolt = <3300000>;
+	};
+};
