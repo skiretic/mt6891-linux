@@ -24,6 +24,27 @@
 
 / {
 	/*
+	 * mediatek_v2 names its components by alias (mtk_ddp_comp_get_id:
+	 * of_alias_get_id(node, "ovl"), ...).  Without an alias every node of a
+	 * type maps to the first table entry, so disp_ovl0_2l also became OVL0
+	 * and its component registration failed with -EBUSY (run 8a).  Same
+	 * numbering as chopin: ovl3 = OVL0_2L.
+	 */
+	aliases {
+		ovl0 = &disp_ovl0;
+		ovl3 = &disp_ovl0_2l;
+		rdma0 = &disp_rdma0;
+		wdma0 = &disp_wdma0;
+		color0 = &disp_color0;
+		ccorr0 = &disp_ccorr0;
+		aal0 = &disp_aal0;
+		gamma0 = &disp_gamma0;
+		dither0 = &disp_dither0;
+		postmask0 = &disp_postmask0;
+		dsi0 = &dsi0;
+	};
+
+	/*
 	 * Panel rails.  Stock switches them as bare GPIOs (lcm-vdd18-gpios,
 	 * bias-gpios) and never writes the OCP2131 bias chip on i2c6 0x3e
 	 * (it reads 0x0f/0x0f = +-5.5 V, LK or chip default).  regulator-boot-on
@@ -99,8 +120,15 @@
 	status = "okay";
 };
 
+/*
+ * No driver binds "mediatek,mailbox-gce-sec" (secure GCE threads need the
+ * vendor TEE).  Left enabled, fw_devlink holds every consumer
+ * (dispsys_config -> mmsys -> mediatek-drm) until the deferred-probe
+ * timeout: run 8a bound the display at 16.6 s instead of during initcalls.
+ */
 &gce_mbox_sec {
 	clocks = <&infracfg_ao CLK_INFRA_AO_GCE>;
+	status = "disabled";
 };
 
 &gce_mbox_m {
@@ -111,6 +139,7 @@
 
 &gce_mbox_m_sec {
 	clocks = <&infracfg_ao CLK_INFRA_AO_GCE2>;
+	status = "disabled";
 };
 
 /*
@@ -123,6 +152,14 @@
 	/delete-property/ pinctrl-0;
 	/delete-property/ pinctrl-1;
 	/delete-property/ pinctrl-2;
+	/* the dtsi list minus the three CLIENT_SEC_CFG* channels on gce_mbox_sec */
+	mboxes = <&gce_mbox 0x0 0x0 0x4>, <&gce_mbox 0x1 0x0 0x4>,
+		 <&gce_mbox 0x2 0x0 0x4>, <&gce_mbox 0x3 0xffffffff 0x2>,
+		 <&gce_mbox 0x5 0xffffffff 0x2>, <&gce_mbox 0x4 0x0 0x4>,
+		 <&gce_mbox 0x6 0x0 0x4>;
+	gce-client-names = "CLIENT_CFG0", "CLIENT_CFG1", "CLIENT_CFG2",
+			   "CLIENT_TRIG_LOOP0", "CLIENT_TRIG_LOOP1",
+			   "CLIENT_SUB_CFG0", "CLIENT_DSI_CFG0";
 };
 
 /*
