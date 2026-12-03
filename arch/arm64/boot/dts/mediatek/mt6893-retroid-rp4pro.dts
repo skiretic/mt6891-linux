@@ -396,6 +396,17 @@
 		regulator {
 			compatible = "mediatek,mt6360-regulator";
 
+			/*
+			 * LDO2 "VTP" = touch controller supply (stock
+			 * live.dts:1663 mt_pmic_vtp_ldo_reg, consumer
+			 * hynitron@1a vtouch-supply; stock runtime 2.8 V,
+			 * device-snapshot/regulators.txt:48).
+			 */
+			mt6360_ldo2: ldo2 {
+				regulator-name = "vtp";
+				regulator-min-microvolt = <2800000>;
+				regulator-max-microvolt = <2800000>;
+			};
 			mt6360_ldo3: ldo3 {
 				regulator-name = "vmc";
 				regulator-min-microvolt = <1800000>;
@@ -559,3 +570,56 @@
 
 /* CPU DVFS through MCUPM (read-only unless mediatek_cpufreq_mcupm.mode=1) */
 #include "mt6893-retroid-rp4pro-cpufreq.dtsi"
+
+/* ------------------------------------------------------------- touchscreen */
+
+/*
+ * Hynitron CST3xx touch (stock live.dts:9331-9342 hynitron@1a, driver hyn_ts;
+ * dmesg chip_ic_type 0x94, project 0x4c57, fw 0x1000003).  The stock driver's
+ * cst3xx paths use the same registers and report format as the mainline
+ * hynitron_cstxxx driver (research/touch.md), so it binds as "hynitron,cst340".
+ *
+ * Coordinates: stock config x_overturn=1, y_overturn=0, xy_exchange=0 on a
+ * 750x1334 range, i.e. the controller reports portrait panel coordinates with
+ * X mirrored.  The node therefore reports raw portrait panel coordinates
+ * (X un-mirrored, no swap); the landscape rotation is done by the compositor
+ * (sway output transform 90 + map_to_output), as for the display itself.
+ *
+ * i2c0 SCL0/SDA0 = GPIO204/205 mode 1, pulled up by the preloader gpio_init
+ * (stock i2c0 node has no pinctrl either).  Stock bus speed 400 kHz.
+ * The controller firmware is never updated by the mainline driver.
+ */
+&pio {
+	touch_pins: touch-pins {
+		pins-irq {
+			/* GPIO21 = EINT21; stock state_eint_as_int */
+			pinmux = <0x1500>;
+			input-enable;
+			bias-disable;
+		};
+		pins-reset {
+			/* GPIO20; stock state_rst_output1 (reset released) */
+			pinmux = <0x1400>;
+			output-high;
+		};
+	};
+};
+
+&i2c0 {
+	status = "okay";
+	clock-frequency = <400000>;
+
+	touchscreen@1a {
+		compatible = "hynitron,cst340";
+		reg = <0x1a>;
+		interrupt-parent = <&pio>;
+		interrupts = <21 IRQ_TYPE_EDGE_FALLING>;
+		reset-gpios = <&pio 20 GPIO_ACTIVE_LOW>;
+		vdd-supply = <&mt6360_ldo2>;
+		pinctrl-names = "default";
+		pinctrl-0 = <&touch_pins>;
+		touchscreen-size-x = <750>;
+		touchscreen-size-y = <1334>;
+		touchscreen-inverted-x;
+	};
+};
