@@ -159,12 +159,13 @@
  * Retroid Pocket 4 Pro: two LK buffers inside mblock-18-framebuffer
  * (0x7e3b0000 + 0xc4e000, marked no-map by the RP4 board tree), both
  * 750x1334 BGRA with a 3072-byte pitch (expdb LK log, OVL module 1 layer 0):
- *   CAND0 0x7eb90000 - live in fastboot mode; /chosen simple-framebuffer
- *   CAND1 0x7e3b0000 - live after a normal boot (boot logo)
+ *   CAND0 0x7e3b0000 - live after a normal boot (boot logo); /chosen
+ *                      simple-framebuffer
+ *   CAND1 0x7eb90000 - the fastboot-mode screen
  * The mirror copies CAND0 into CAND1, so fbcon is visible either way.
  */
-#define FB_CAND0		0x7eb90000U
-#define FB_CAND1		0x7e3b0000U
+#define FB_CAND0		0x7e3b0000U
+#define FB_CAND1		0x7eb90000U
 #define FB_STRIDE		3072U
 #define FB_WIDTH		750U
 #define FB_HEIGHT		1334U
