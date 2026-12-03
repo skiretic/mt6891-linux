@@ -350,12 +350,70 @@ static void chopin_mtcmos_on(struct panfrost_device *pfdev)
 			clk_prepare_enable(pfdev->mtcmos_clks[i]);
 }
 
-static void chopin_gpu_rails_on(struct device *dev)
+/*
+ * MT6893 boards that describe the GPU rails in DT (mali-supply = the MT6315
+ * buck that feeds the GPU, sram-supply = its SRAM LDO), e.g. the Retroid
+ * Pocket 4 Pro, where vgpu11 is not a GPU rail.  Order as the vendor gpufreq
+ * driver's mt_gpufreq_buck_control(): VGPU first, then VSRAM_GPU.  The
+ * voltages are whatever the regulator constraints applied (no OPP table, so
+ * no devfreq on this SoC).  The rails are left on at remove, like the MTCMOS
+ * islands, so they never drop under a powered GPU.
+ *
+ * Returns 1 if the rails were taken from DT, 0 if not described, or an error
+ * (-EPROBE_DEFER until the SPMI/MT6315 regulator has probed).
+ */
+static int mt6893_gpu_dt_rails_on(struct device *dev)
+{
+	struct regulator *vgpu, *vsram;
+	int ret;
+
+	if (!of_property_present(dev->of_node, "mali-supply"))
+		return 0;
+
+	vgpu = devm_regulator_get(dev, "mali");
+	if (IS_ERR(vgpu))
+		return dev_err_probe(dev, PTR_ERR(vgpu), "mali-supply\n");
+
+	vsram = devm_regulator_get_optional(dev, "sram");
+	if (IS_ERR(vsram)) {
+		if (PTR_ERR(vsram) != -ENODEV)
+			return dev_err_probe(dev, PTR_ERR(vsram), "sram-supply\n");
+		vsram = NULL;
+	}
+
+	dev_info(dev, "GPU rails before: vgpu %s %d uV, vsram %s %d uV\n",
+		 regulator_is_enabled(vgpu) ? "on" : "off",
+		 regulator_get_voltage(vgpu),
+		 vsram && regulator_is_enabled(vsram) ? "on" : "off",
+		 vsram ? regulator_get_voltage(vsram) : 0);
+
+	ret = regulator_enable(vgpu);
+	if (ret)
+		return dev_err_probe(dev, ret, "enable vgpu\n");
+
+	if (vsram) {
+		ret = regulator_enable(vsram);
+		if (ret)
+			return dev_err_probe(dev, ret, "enable vsram\n");
+	}
+
+	dev_info(dev, "GPU rails on: vgpu %d uV, vsram %d uV\n",
+		 regulator_get_voltage(vgpu),
+		 vsram ? regulator_get_voltage(vsram) : 0);
+	return 1;
+}
+
+static int chopin_gpu_rails_on(struct device *dev)
 {
 	struct regulator *vsram, *vgpu;
+	int ret;
 
 	if (!of_machine_is_compatible("mediatek,MT6893"))
-		return;
+		return 0;
+
+	ret = mt6893_gpu_dt_rails_on(dev);
+	if (ret)
+		return ret < 0 ? ret : 0;
 
 	/* Same order as the vendor gpufreq driver.  Going through the SPM
 	 * domain-supply path instead hard-resets this board. */
@@ -366,6 +424,8 @@ static void chopin_gpu_rails_on(struct device *dev)
 	vgpu = regulator_get(NULL, "vgpu11");
 	if (!IS_ERR_OR_NULL(vgpu))
 		regulator_enable(vgpu);
+
+	return 0;
 }
 
 /*
@@ -443,7 +503,9 @@ int panfrost_device_init(struct panfrost_device *pfdev)
 	if (err)
 		return err;
 
-	chopin_gpu_rails_on(pfdev->base.dev);
+	err = chopin_gpu_rails_on(pfdev->base.dev);
+	if (err)
+		return err;
 	chopin_mtcmos_on(pfdev);
 
 	mutex_init(&pfdev->sched_lock);
