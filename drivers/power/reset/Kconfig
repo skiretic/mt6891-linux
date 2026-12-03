@@ -208,6 +208,17 @@ config POWER_RESET_MT6323
 
 	  Say Y if you have a board where MT6323 could be found.
 
+config POWER_RESET_MT6359
+	bool "MediaTek MT6359 power-off driver"
+	depends on MFD_MT6397 && OF
+	help
+	  Power off by clearing the RG_PWRHOLD bit of the MediaTek MT6359
+	  PMIC through the PMIC wrapper, as the vendor kernel does on MT6893
+	  boards. Also logs the PMIC power-on/off status registers at probe.
+
+	  Say Y if you have a board with an MT6359 PMIC that is described by
+	  a mediatek,mt6359-pwrc node.
+
 config POWER_RESET_QNAP
 	bool "QNAP power-off driver"
 	depends on PLAT_ORION
