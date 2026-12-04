@@ -78,62 +78,13 @@
 };
 
 /*
- * Indicator LEDs on the MT6360 current sinks (registers 0x380-0x384).
- * Stock: an MT6360 "rgbled" node with four sinks, defaults "cc_mode" for
- * ISINK1-3 (charger controlled), but CONFIG_MT6360_PMU_RGBLED is not set, so
- * stock Android never touches them and /sys/class/leds has only lcd-backlight
- * and vibrator.  The odm led@0..5 nodes are generic MTK placeholders
- * (led_mode 0).  Whether any sink is wired to an LED on this board is
- * UNKNOWN (misc-hw.md L-tests).
- *
- * ISINK1 is the MT6360 hardware charge indicator (RGBEN bit 3 CHRINDSEL = 0:
- * lit by the charger while charging).  Registering it switches it to software
- * control (leds-mt6360 sets CHRINDSEL), so the hardware charge light (if one
- * is wired there) is off while the module is loaded.
- * Image 22: on the handheld ISINK2/ISINK3 light nothing visible; the only
- * visible LED sits near the D-pad (likely ISINK1).  To find its sink, all four
- * sinks are plain software LEDs, off at probe, no trigger: led@0 ISINK1,
- * led@1 ISINK2, led@2 ISINK3 (6 mA cap, 2 mA steps, 24 mA max sink) and
- * led@3 the moonlight sink ISNKML (stock led4, trigger "none"; 5 mA steps,
- * so the 6 mA cap rounds down to 5 mA).  Light one at a time via
- * /sys/class/leds/<color>:indicator/brightness.
+ * No indicator LED: the Retroid Pocket 4 Pro has none (owner, 2026-12-03:
+ * the "LED" pinhole next to the D-pad is the microphone).  Images 21/22 lit
+ * each MT6360 current sink (ISINK1-3, ISNKML) at 6 mA and nothing visible
+ * lit, and stock Android never registers them (CONFIG_MT6360_PMU_RGBLED is
+ * not set; /sys/class/leds has only lcd-backlight and vibrator).  So the
+ * MT6360 led-controller is not described at all: leds-mt6360 does not bind,
+ * the sinks stay as the bootloader left them (ISINK1 in hardware
+ * charge-indicator mode, CHRINDSEL untouched) and userspace finds no
+ * indicator LEDs to drive into unconnected pins.
  */
-&mt6360 {
-	led-controller {
-		compatible = "mediatek,mt6360-led";
-		#address-cells = <1>;
-		#size-cells = <0>;
-
-		led@0 {
-			reg = <0>;
-			color = <LED_COLOR_ID_RED>;
-			function = LED_FUNCTION_INDICATOR;
-			led-max-microamp = <6000>;
-			default-state = "off";
-		};
-
-		led@1 {
-			reg = <1>;
-			color = <LED_COLOR_ID_GREEN>;
-			function = LED_FUNCTION_INDICATOR;
-			led-max-microamp = <6000>;
-			default-state = "off";
-		};
-
-		led@2 {
-			reg = <2>;
-			color = <LED_COLOR_ID_BLUE>;
-			function = LED_FUNCTION_INDICATOR;
-			led-max-microamp = <6000>;
-			default-state = "off";
-		};
-
-		led@3 {
-			reg = <3>;
-			color = <LED_COLOR_ID_WHITE>;
-			function = LED_FUNCTION_INDICATOR;
-			led-max-microamp = <6000>;
-			default-state = "off";
-		};
-	};
-};
