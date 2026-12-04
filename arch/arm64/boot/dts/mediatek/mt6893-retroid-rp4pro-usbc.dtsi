@@ -19,6 +19,11 @@
  * Both drivers are modules (CONFIG_CHARGER_MT6360=m, CONFIG_TYPEC_MT6360=m);
  * with neither loaded these nodes change nothing.
  *
+ * The TCPC's supply is otg-vbus-supply, never vbus-supply: i2c-mt65xx looks
+ * up an optional "vbus" bus regulator and the regulator core searches every
+ * descendant of the bus node for that property, so a vbus-supply anywhere
+ * below i2c5 makes the bus wait for the charger behind it (image 23u).
+ *
  * PDOs as chopin's working TCPM node (5 V only, USB comm, no data-swap or
  * dual-role flags advertised); try-power-role sink so a dual-role partner
  * (a Mac's USB-C port) leaves this port in the device role.
@@ -43,7 +48,7 @@
 		compatible = "mediatek,mt6360-tcpc";
 		interrupts-extended = <&pio 25 IRQ_TYPE_LEVEL_LOW>;
 		interrupt-names = "PD_IRQB";
-		vbus-supply = <&otg_vbus>;
+		otg-vbus-supply = <&otg_vbus>;
 		/* resolved lazily by TCPM (tcpm_role_sw_lookup, chopin) */
 		usb-role-switch = <&{/usb@11201000}>;
 

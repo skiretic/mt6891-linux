@@ -158,9 +158,16 @@ static int mt6360_tcpc_init(struct tcpci *tcpci, struct tcpci_data *tdata)
  * rp4pro: source VBUS.  The MT6360 TCPC has no VBUS switch of its own; on
  * this board the 5 V for a sink partner (OTG) is the MT6360 charger's boost
  * (stock live.dts otg_vbus "usb-otg-vbus" under mt6360_chg).  Follow the
- * tcpci_mt6370 pattern with an optional "vbus" supply, but track our own
- * enable so a boost left on by the bootloader cannot unbalance the count.
+ * tcpci_mt6370 pattern with an optional supply, but track our own enable
+ * so a boost left on by the bootloader cannot unbalance the count.
  * Return 0 so tcpci still issues the TCPC VBUS commands as before.
+ *
+ * The supply is "otg-vbus" (otg-vbus-supply), NOT "vbus": the TCPC node
+ * sits below an I2C bus node, and i2c-mt65xx asks for its own optional
+ * "vbus" bus regulator, which the regulator core also searches for in
+ * every descendant node (of_get_child_regulator).  A vbus-supply here is
+ * taken for the bus supply, and the bus then defers on a regulator that
+ * lives behind it (image 23u: no i2c5, no MT6360, no SD card).
  */
 static int mt6360_tcpc_set_vbus(struct tcpci *tcpci, struct tcpci_data *tdata,
 				bool source, bool sink)
@@ -213,11 +220,11 @@ static int mt6360_tcpc_probe(struct platform_device *pdev)
 
 	mti->tdata.init = mt6360_tcpc_init;
 
-	mti->vbus = devm_regulator_get_optional(&pdev->dev, "vbus");
+	mti->vbus = devm_regulator_get_optional(&pdev->dev, "otg-vbus");
 	if (IS_ERR(mti->vbus)) {
 		ret = PTR_ERR(mti->vbus);
 		if (ret != -ENODEV)
-			return dev_err_probe(&pdev->dev, ret, "Failed to get vbus supply\n");
+			return dev_err_probe(&pdev->dev, ret, "Failed to get otg-vbus supply\n");
 		mti->vbus = NULL;
 	} else {
 		mti->tdata.set_vbus = mt6360_tcpc_set_vbus;
