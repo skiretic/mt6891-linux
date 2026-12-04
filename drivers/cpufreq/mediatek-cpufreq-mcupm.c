@@ -692,8 +692,18 @@ static int mcupm_target_index(struct cpufreq_policy *policy, unsigned int index)
 static unsigned int mcupm_fast_switch(struct cpufreq_policy *policy,
 				      unsigned int target_freq)
 {
-	int index = cpufreq_table_find_index_dl(policy, target_freq, false);
+	/*
+	 * The table is in ascending order (mcupm_build_tables()), so the
+	 * lookup has to be the one for the order the core recorded.  Up to
+	 * image 21 this was cpufreq_table_find_index_dl(), the lookup for
+	 * descending tables: on an ascending table it stops at entry 0, so
+	 * every schedutil request became the slowest OPP and policy->cur
+	 * never moved (run 21t).
+	 */
+	int index = cpufreq_table_find_index_l(policy, target_freq, false);
 
+	if (index < 0)
+		return 0;
 	mcupm_set_idx(cpu_to_cluster(policy->cpu),
 		      policy->freq_table[index].driver_data);
 	return policy->freq_table[index].frequency;
