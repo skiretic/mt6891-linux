@@ -88,11 +88,15 @@
  *
  * ISINK1 is the MT6360 hardware charge indicator (RGBEN bit 3 CHRINDSEL = 0:
  * lit by the charger while charging).  Registering it switches it to software
- * control (leds-mt6360 sets CHRINDSEL), which would silently drop a working
- * hardware charge light, so it stays disabled until the device shows what is
- * wired there; when enabled, the "battery-charging-or-full" trigger from
- * rp4pro-adc-battery reproduces the hardware behaviour.  ISINK2/ISINK3 are
- * exposed as plain software LEDs, off at probe, 6 mA cap (24 mA max sink).
+ * control (leds-mt6360 sets CHRINDSEL), so the hardware charge light (if one
+ * is wired there) is off while the module is loaded.
+ * Image 22: on the handheld ISINK2/ISINK3 light nothing visible; the only
+ * visible LED sits near the D-pad (likely ISINK1).  To find its sink, all four
+ * sinks are plain software LEDs, off at probe, no trigger: led@0 ISINK1,
+ * led@1 ISINK2, led@2 ISINK3 (6 mA cap, 2 mA steps, 24 mA max sink) and
+ * led@3 the moonlight sink ISNKML (stock led4, trigger "none"; 5 mA steps,
+ * so the 6 mA cap rounds down to 5 mA).  Light one at a time via
+ * /sys/class/leds/<color>:indicator/brightness.
  */
 &mt6360 {
 	led-controller {
@@ -103,10 +107,9 @@
 		led@0 {
 			reg = <0>;
 			color = <LED_COLOR_ID_RED>;
-			function = LED_FUNCTION_CHARGING;
+			function = LED_FUNCTION_INDICATOR;
 			led-max-microamp = <6000>;
-			linux,default-trigger = "battery-charging-or-full";
-			status = "disabled";
+			default-state = "off";
 		};
 
 		led@1 {
@@ -120,6 +123,14 @@
 		led@2 {
 			reg = <2>;
 			color = <LED_COLOR_ID_BLUE>;
+			function = LED_FUNCTION_INDICATOR;
+			led-max-microamp = <6000>;
+			default-state = "off";
+		};
+
+		led@3 {
+			reg = <3>;
+			color = <LED_COLOR_ID_WHITE>;
 			function = LED_FUNCTION_INDICATOR;
 			led-max-microamp = <6000>;
 			default-state = "off";
