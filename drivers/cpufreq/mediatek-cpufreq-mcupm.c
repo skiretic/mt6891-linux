@@ -29,6 +29,12 @@
  *  - mode=2: as mode=1 without the liveness ping (for a firmware that only
  *    answers it after the stock PLT_INIT handshake).
  *
+ * Diagnostics (debugfs mtk-mcupm-cpufreq/): csram (raw), notify, state (what
+ * cpufreq asked for, what was written, what the firmware reports, the rails as
+ * the firmware and the PMICs report them), fwlog (the firmware's DVFS log ring
+ * decoded).  trace=N lets a 250 ms monitor log up to N request/read-back
+ * lines to dmesg.
+ *
  * Copyright (C) 2026 rp4pro bring-up
  */
 
@@ -40,6 +46,7 @@
 #include <linux/interrupt.h>
 #include <linux/io.h>
 #include <linux/iopoll.h>
+#include <linux/jiffies.h>
 #include <linux/kernel.h>
 #include <linux/module.h>
 #include <linux/of.h>
@@ -49,22 +56,41 @@
 #include <linux/seq_file.h>
 #include <linux/slab.h>
 #include <linux/spmi.h>
+#include <linux/workqueue.h>
 
 static int mode;
 module_param(mode, int, 0444);
 MODULE_PARM_DESC(mode, "0: read-only probe (default), 1: ping MCUPM, start DVFS, register cpufreq, 2: as 1 without the ping");
+
+static int trace;
+static int mcupm_trace_set(const char *val, const struct kernel_param *kp);
+static const struct kernel_param_ops mcupm_trace_ops = {
+	.set = mcupm_trace_set,
+	.get = param_get_int,
+};
+module_param_cb(trace, &mcupm_trace_ops, &trace, 0644);
+MODULE_PARM_DESC(trace, "request/read-back lines the monitor may still log to dmesg (0: monitor off); writable");
 
 /* ------------------------------------------------------------ CSRAM layout */
 #define CSRAM_SIZE		0x1400
 #define OFFS_TBL_S		0x0010	/* OPP table, 36 words per cluster */
 #define OFFS_TBL_E		0x0250
 #define OFFS_DATA_S		0x02a0
+#define OFFS_TURBO_DIS		0x02b8
 #define OFFS_SCHED_DIS		0x02bc
+#define OFFS_STRESS_EN		0x02c0
 #define OFFS_PPM_LIMIT_S	0x0320	/* (max-perf idx << 16) | min-perf idx */
+/* firmware's view of the rails, 10 uV: vproc2, vproc1, vsram2, vsram1 */
 #define OFFS_CUR_VPROC_S	0x032c
 #define OFFS_CUR_FREQ_S		0x0354	/* current OPP index per cluster */
 #define OFFS_WFI_S		0x037c	/* requested OPP index per cluster */
+/* firmware DVFS log ring: {time lo, time hi (ns), LL, L, B, CCI} per entry */
+#define OFFS_LOG_S		0x03d0
+#define DVFS_LOG_NUM		125
+#define ENTRY_EACH_LOG		6
 #define OFFS_CCI_TBL_S		0x0fa0	/* 32 x 16 bytes, CCI index map */
+/* not in the vendor header; run 21t: kHz the firmware runs LL, L, B, CCI at */
+#define OFFS_FW_KHZ_S		0x11e0
 #define OFFS_CLUSTER_ONOFF_S	0x1224
 
 #define REPO_GUARD0		0x55aa55aa
@@ -135,6 +161,9 @@ enum {
  * 750 mV = vendor VBOOT_VOLT / eem VBOOT_PMIC_VAL.
  */
 #define MIN_VSRAM_BOOT_VOLT	75000
+
+#define MON_PERIOD_MS		250
+#define MON_LAG_MS		1000
 
 /*
  * FY_26G26G, the table the stock kernel selects for CPU level 0 (efuse
@@ -244,6 +273,19 @@ static const u8 cci_26g26g[2 * NR_FREQ][NR_FREQ] = {
 	{  0,  0,  0,  1,  1,  2,  3,  4,  5,  6,  8,  9, 10, 12, 14, 15 },
 };
 
+/* what cpufreq asked for, per cluster (diagnostics; written without a lock) */
+struct mcupm_cluster_stat {
+	unsigned long nr_fast;		/* ->fast_switch() calls */
+	unsigned long nr_target;	/* ->target_index() calls */
+	u32 asked_khz;			/* frequency of the last request */
+	u32 wrote_idx;			/* OPP index it put in OFFS_WFI_S */
+	/* monitor */
+	u32 mon_wfi, mon_cur;
+	bool mon_called;		/* first request already logged */
+	unsigned long lag_since;	/* jiffies | 1; 0: the firmware follows */
+	bool lag_warned;
+};
+
 struct mcupm_cpufreq {
 	struct device *dev;
 	void __iomem *csram;
@@ -256,6 +298,8 @@ struct mcupm_cpufreq {
 	/* 10 uV units; [0] = proc1/sram1 (L+B), [1] = proc2/sram2 (LL+CCI) */
 	u32 vproc[2], vsram[2], vsram_rg[2];
 	struct cpufreq_frequency_table table[NR_CLUSTERS][NR_FREQ + 1];
+	struct mcupm_cluster_stat stat[NR_CLUSTERS];
+	struct delayed_work mon;
 	u32 notify[4];
 	unsigned long notify_cnt;
 	struct dentry *dbg;
@@ -677,15 +721,38 @@ static int mcupm_check_running(struct mcupm_cpufreq *m)
 
 /* ------------------------------------------------------------------ cpufreq */
 
-static void mcupm_set_idx(int cl, unsigned int idx)
+/* cpuhvfs_set_dvfs(): the whole request is the OPP index in OFFS_WFI_S */
+static void mcupm_set_idx(struct cpufreq_policy *policy, unsigned int index,
+			  unsigned int asked_khz, bool fast)
 {
-	writel_relaxed(idx, mcf->csram + OFFS_WFI_S + 4 * cl);
+	int cl = cpu_to_cluster(policy->cpu);
+	struct mcupm_cluster_stat *st = &mcf->stat[cl];
+	u32 idx = policy->freq_table[index].driver_data;
+
+	writel(idx, mcf->csram + OFFS_WFI_S + 4 * cl);
+	st->asked_khz = asked_khz;
+	st->wrote_idx = idx;
+	if (fast)
+		st->nr_fast++;
+	else
+		st->nr_target++;
 }
 
 static int mcupm_target_index(struct cpufreq_policy *policy, unsigned int index)
 {
-	mcupm_set_idx(cpu_to_cluster(policy->cpu),
-		      policy->freq_table[index].driver_data);
+	/*
+	 * Process context (userspace/performance governors, schedutil without
+	 * fast switching): log before the write, so that the console in pstore
+	 * names the request if the system does not survive it.
+	 */
+	if (trace > 0) {
+		trace--;
+		dev_info(mcf->dev, "target policy%u: %u -> %u kHz, idx %u\n",
+			 policy->cpu, policy->cur,
+			 policy->freq_table[index].frequency,
+			 policy->freq_table[index].driver_data);
+	}
+	mcupm_set_idx(policy, index, policy->freq_table[index].frequency, false);
 	return 0;
 }
 
@@ -704,8 +771,7 @@ static unsigned int mcupm_fast_switch(struct cpufreq_policy *policy,
 
 	if (index < 0)
 		return 0;
-	mcupm_set_idx(cpu_to_cluster(policy->cpu),
-		      policy->freq_table[index].driver_data);
+	mcupm_set_idx(policy, index, target_freq, true);
 	return policy->freq_table[index].frequency;
 }
 
@@ -812,6 +878,245 @@ static int mcupm_notify_show(struct seq_file *s, void *unused)
 }
 DEFINE_SHOW_ATTRIBUTE(mcupm_notify);
 
+/* --------------------------------------------------------------- diagnostics */
+
+static const char * const dvfs_name[NR_DVFS] = { "LL", "L", "B", "CCI" };
+/* OFFS_CUR_VPROC_S slot (vendor enum mt_cpu_dvfs_buck_id) per DVFS domain */
+static const u8 vproc_slot[NR_DVFS] = { 0, 1, 1, 0 };
+static const u8 vsram_slot[NR_DVFS] = { 2, 3, 3, 2 };
+
+/* one DVFS domain as CSRAM shows it now; voltages in 10 uV */
+struct mcupm_view {
+	u32 wfi, cur, khz, vproc, vsram;
+};
+
+static void mcupm_view(struct mcupm_cpufreq *m, int d, struct mcupm_view *v)
+{
+	void __iomem *c = m->csram;
+
+	v->wfi = d < NR_CLUSTERS ? readl(c + OFFS_WFI_S + 4 * d) : 0;
+	v->cur = readl(c + OFFS_CUR_FREQ_S + 4 * d);
+	v->khz = readl(c + OFFS_FW_KHZ_S + 4 * d);
+	v->vproc = readl(c + OFFS_CUR_VPROC_S + 4 * vproc_slot[d]);
+	v->vsram = readl(c + OFFS_CUR_VPROC_S + 4 * vsram_slot[d]);
+}
+
+static unsigned int idx_mhz(int d, u32 idx)
+{
+	return idx < NR_FREQ ? (*dvfs_row(d, idx))[0] : 0;
+}
+
+static void mcupm_trace_line(struct mcupm_cpufreq *m, int cl, const char *what)
+{
+	struct mcupm_cluster_stat *st = &m->stat[cl];
+	struct mcupm_view v;
+
+	mcupm_view(m, cl, &v);
+	dev_info(m->dev, "%s %s: asked %u kHz idx %u; csram req %u cur %u (%u MHz, fw %u kHz) vproc %u vsram %u uV; calls fast %lu target %lu\n",
+		 what, dvfs_name[cl], st->asked_khz, st->wrote_idx, v.wfi,
+		 v.cur, idx_mhz(cl, v.cur), v.khz, v.vproc * 10, v.vsram * 10,
+		 st->nr_fast, st->nr_target);
+}
+
+/*
+ * Every MON_PERIOD_MS while the trace budget lasts: one line per cluster
+ * whose requested or current OPP index changed since its last line (and for
+ * its first request), and one warning when the firmware has not reached the
+ * requested index for MON_LAG_MS.  The request path itself (scheduler
+ * context under schedutil) only counts.
+ */
+static void mcupm_monitor(struct work_struct *work)
+{
+	struct mcupm_cpufreq *m = container_of(to_delayed_work(work),
+					       struct mcupm_cpufreq, mon);
+	int cl;
+
+	for (cl = 0; cl < NR_CLUSTERS && trace > 0; cl++) {
+		struct mcupm_cluster_stat *st = &m->stat[cl];
+		u32 wfi = readl(m->csram + OFFS_WFI_S + 4 * cl);
+		u32 cur = readl(m->csram + OFFS_CUR_FREQ_S + 4 * cl);
+		bool called;
+
+		if (wfi == cur) {
+			st->lag_since = 0;
+			st->lag_warned = false;
+		} else if (!st->lag_since) {
+			st->lag_since = jiffies | 1;
+		} else if (!st->lag_warned &&
+			   time_after(jiffies, st->lag_since +
+				      msecs_to_jiffies(MON_LAG_MS))) {
+			st->lag_warned = true;
+			st->mon_wfi = wfi;
+			st->mon_cur = cur;
+			mcupm_trace_line(m, cl, "NOT FOLLOWED");
+			trace--;
+			continue;
+		}
+		called = st->nr_fast || st->nr_target;
+		if (wfi == st->mon_wfi && cur == st->mon_cur &&
+		    called == st->mon_called)
+			continue;
+		st->mon_wfi = wfi;
+		st->mon_cur = cur;
+		st->mon_called = called;
+		mcupm_trace_line(m, cl, "trace");
+		trace--;
+	}
+
+	if (trace > 0)
+		schedule_delayed_work(&m->mon, msecs_to_jiffies(MON_PERIOD_MS));
+	else
+		dev_info(m->dev, "trace budget used up; echo N > /sys/module/mediatek_cpufreq_mcupm/parameters/trace for N more lines\n");
+}
+
+static int mcupm_trace_set(const char *val, const struct kernel_param *kp)
+{
+	int ret = param_set_int(val, kp);
+
+	/* mcf is set once the cpufreq driver runs; the cmdline value is picked up there */
+	if (!ret && trace > 0 && mcf)
+		mod_delayed_work(system_wq, &mcf->mon, 0);
+	return ret;
+}
+
+/* the rails as the PMICs report them now (read-only, as mcupm_read_rails()) */
+static int mcupm_sample_rails(struct mcupm_cpufreq *m, u32 vproc[2], u32 vsram[2])
+{
+	static const u16 da_p[2] = { MT6359P_VSRAM_PROC1_DA, MT6359P_VSRAM_PROC2_DA };
+	static const u16 da[2] = { MT6359_VSRAM_PROC1_DA, MT6359_VSRAM_PROC2_DA };
+	unsigned int d;
+	u8 sel;
+	int ret, i;
+
+	ret = spmi_read_u8(m->spmi, 6, MT6315_BUCK_TOP_ELR0, &sel);
+	if (ret)
+		return ret;
+	vproc[0] = sel * 625;
+	ret = spmi_read_u8(m->spmi, 7, MT6315_BUCK_TOP_ELR4, &sel);
+	if (ret)
+		return ret;
+	vproc[1] = sel * 625;
+	for (i = 0; i < 2; i++) {
+		ret = regmap_read(m->pwrap, m->mt6359p ? da_p[i] : da[i], &d);
+		if (ret)
+			return ret;
+		vsram[i] = 50000 + ((d >> VSRAM_DA_SHIFT) & VSRAM_VOSEL_MASK) * 625;
+	}
+	return 0;
+}
+
+static void mcupm_state_policy(struct seq_file *s, int cl)
+{
+	struct cpufreq_policy *policy = NULL;
+	unsigned int cpu;
+
+	for_each_online_cpu(cpu) {
+		if (cpu_to_cluster(cpu) != cl)
+			continue;
+		policy = cpufreq_cpu_get(cpu);
+		break;
+	}
+	if (!policy) {
+		seq_puts(s, "    no cpufreq policy (cluster offline or driver not registered)\n");
+		return;
+	}
+	seq_printf(s, "    policy%u: governor %s fast_switch %d cur %u min %u max %u kHz\n",
+		   policy->cpu, policy->governor ? policy->governor->name : "-",
+		   policy->fast_switch_enabled, policy->cur, policy->min,
+		   policy->max);
+	cpufreq_cpu_put(policy);
+}
+
+static int mcupm_state_show(struct seq_file *s, void *unused)
+{
+	struct mcupm_cpufreq *m = s->private;
+	void __iomem *c = m->csram;
+	u32 vproc[2], vsram[2];
+	int d, i, ret;
+
+	seq_printf(s, "mode %d cpufreq %s trace %d sched_dis %u turbo_dis %u stress %u\n",
+		   mode, mcf == m ? "registered" : "not registered", trace,
+		   readl(c + OFFS_SCHED_DIS), readl(c + OFFS_TURBO_DIS),
+		   readl(c + OFFS_STRESS_EN));
+	seq_printf(s, "notify count %lu last %08x %08x %08x %08x; mbox send sta 0x%08x recv sta 0x%08x\n",
+		   m->notify_cnt, m->notify[0], m->notify[1], m->notify[2],
+		   m->notify[3], readl(m->mbox_regs + MBOX_REG_SEND_STA),
+		   readl(m->mbox_regs + MBOX_REG_RECV_STA));
+
+	for (d = 0; d < NR_DVFS; d++) {
+		struct mcupm_view v;
+
+		mcupm_view(m, d, &v);
+		if (d < NR_CLUSTERS) {
+			struct mcupm_cluster_stat *st = &m->stat[d];
+			u32 ppm = readl(c + OFFS_PPM_LIMIT_S + 4 * d);
+
+			seq_printf(s, "%s: asked %u kHz idx %u; csram req %u cur %u (%u MHz, fw %u kHz) vproc %u vsram %u uV; ppm limit %u base %u onoff %08x; calls fast %lu target %lu\n",
+				   dvfs_name[d], st->asked_khz, st->wrote_idx,
+				   v.wfi, v.cur, idx_mhz(d, v.cur), v.khz,
+				   v.vproc * 10, v.vsram * 10, ppm >> 16,
+				   ppm & 0xffff,
+				   readl(c + OFFS_CLUSTER_ONOFF_S + 4 * d),
+				   st->nr_fast, st->nr_target);
+			if (mcf == m)
+				mcupm_state_policy(s, d);
+		} else {
+			seq_printf(s, "%s: csram cur %u (%u MHz, fw %u kHz) vproc %u vsram %u uV\n",
+				   dvfs_name[d], v.cur, idx_mhz(d, v.cur), v.khz,
+				   v.vproc * 10, v.vsram * 10);
+		}
+	}
+
+	ret = mcupm_sample_rails(m, vproc, vsram);
+	if (ret) {
+		seq_printf(s, "pmic read failed: %d\n", ret);
+		return 0;
+	}
+	seq_printf(s, "pmic (read-only): vproc1 %u uV vsram1 %u uV, vproc2 %u uV vsram2 %u uV\n",
+		   vproc[0] * 10, vsram[0] * 10, vproc[1] * 10, vsram[1] * 10);
+	for (i = 0; i < 2; i++)
+		if (vproc[i] > MAX_VPROC_VOLT || vsram[i] > MAX_VSRAM_VOLT)
+			seq_printf(s, "RAIL %d ABOVE THE VENDOR MAXIMUM (%u uV)\n",
+				   i + 1, MAX_VPROC_VOLT * 10);
+	return 0;
+}
+DEFINE_SHOW_ATTRIBUTE(mcupm_state);
+
+/* vendor struct cpu_dvfs_log: one word per DVFS domain after the time stamp */
+static int mcupm_fwlog_show(struct seq_file *s, void *unused)
+{
+	struct mcupm_cpufreq *m = s->private;
+	int e, d;
+
+	seq_printf(s, "last notify: entries %04x..%04x (ring %04x..%04x, time in ns)\n",
+		   m->notify[0], m->notify[1], OFFS_LOG_S,
+		   OFFS_LOG_S + 4 * ENTRY_EACH_LOG * DVFS_LOG_NUM);
+	for (e = 0; e < DVFS_LOG_NUM; e++) {
+		unsigned int offs = OFFS_LOG_S + 4 * ENTRY_EACH_LOG * e;
+		void __iomem *p = m->csram + offs;
+		u64 ts = ((u64)readl(p + 4) << 32) | readl(p);
+		u32 w[NR_DVFS];
+		bool any = ts;
+
+		for (d = 0; d < NR_DVFS; d++) {
+			w[d] = readl(p + 8 + 4 * d);
+			any |= w[d];
+		}
+		if (!any)
+			continue;
+		seq_printf(s, "%04x %llu", offs, ts);
+		for (d = 0; d < NR_DVFS; d++)
+			seq_printf(s, " | %s en %u lim %u base %u opp %u sch %u wfi %u",
+				   dvfs_name[d], (w[d] >> 2) & 3,
+				   (w[d] >> 4) & 15, (w[d] >> 8) & 15,
+				   (w[d] >> 12) & 15, (w[d] >> 16) & 31,
+				   (w[d] >> 21) & 15);
+		seq_putc(s, '\n');
+	}
+	return 0;
+}
+DEFINE_SHOW_ATTRIBUTE(mcupm_fwlog);
+
 static void mcupm_debugfs(struct mcupm_cpufreq *m)
 {
 	int i, n = CSRAM_SIZE / 4;
@@ -829,6 +1134,8 @@ static void mcupm_debugfs(struct mcupm_cpufreq *m)
 	m->dbg = debugfs_create_dir("mtk-mcupm-cpufreq", NULL);
 	debugfs_create_regset32("csram", 0400, m->dbg, &m->regset);
 	debugfs_create_file("notify", 0400, m->dbg, m, &mcupm_notify_fops);
+	debugfs_create_file("state", 0400, m->dbg, m, &mcupm_state_fops);
+	debugfs_create_file("fwlog", 0400, m->dbg, m, &mcupm_fwlog_fops);
 }
 
 static int mcupm_get_pmics(struct mcupm_cpufreq *m)
@@ -877,12 +1184,13 @@ static int mcupm_cpufreq_probe(struct platform_device *pdev)
 {
 	struct mcupm_cpufreq *m;
 	u32 level = 0;
-	int ret, irq;
+	int ret, irq, i;
 
 	m = devm_kzalloc(&pdev->dev, sizeof(*m), GFP_KERNEL);
 	if (!m)
 		return -ENOMEM;
 	m->dev = &pdev->dev;
+	INIT_DELAYED_WORK(&m->mon, mcupm_monitor);
 
 	of_property_read_u32(pdev->dev.of_node, "mediatek,cpu-level", &level);
 	if (level != 0)
@@ -945,6 +1253,11 @@ static int mcupm_cpufreq_probe(struct platform_device *pdev)
 	mbox_log_status(m, "after start");
 
 	mcupm_build_tables(m);
+	for (i = 0; i < NR_CLUSTERS; i++) {
+		/* never a valid index: the monitor logs a first line per cluster */
+		m->stat[i].mon_wfi = ~0;
+		m->stat[i].mon_cur = ~0;
+	}
 	mcf = m;
 	ret = cpufreq_register_driver(&mcupm_cpufreq_driver);
 	if (ret) {
@@ -954,6 +1267,8 @@ static int mcupm_cpufreq_probe(struct platform_device *pdev)
 		return 0;
 	}
 	dev_info(m->dev, "MCUPM CPU DVFS running\n");
+	if (trace > 0)
+		schedule_delayed_work(&m->mon, msecs_to_jiffies(MON_PERIOD_MS));
 	return 0;
 }
 
