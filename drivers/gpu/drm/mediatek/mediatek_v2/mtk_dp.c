@@ -3506,7 +3506,95 @@ static void mtk_dp_conn_destroy(struct drm_connector *conn)
 	drm_connector_cleanup(conn);
 }
 
+/*
+ * rp4pro (image 34dp, stage S4): HPD from the USB-C DisplayPort alt mode.
+ * typec_displayport reports the partner's HPD through
+ * drm_connector_oob_hotplug_event() on the fwnode named by the connector's
+ * "displayport" property (= this dp_tx node, conn.fwnode).  Stock does the
+ * same through its ODM usb_dp driver: HPD high -> mtk_dp_HPDInterruptSet(
+ * HPD_CONNECT) -> REG3414 = 0x3; IRQ_HPD -> HPD_INT_EVNET; unplug ->
+ * HPD_DISCONNECT.  The oob event carries no IRQ_HPD bit: a "connected" while
+ * already connected is an Attention with HPD high, i.e. IRQ_HPD, as stock.
+ * Connect is deferred by RP4_OOB_CONNECT_MS: typec_displayport signals HPD
+ * before it programs the crossbar for DP (dp_altmode_configured()).
+ * oob_hpd=0 (/sys/module/mediatek_drm/parameters/oob_hpd) ignores these
+ * events, for the manual stage S3 test through rp4_dp.
+ */
+#define RP4_OOB_CONNECT_MS	150
+#define RP4_OOB_CONNECT		BIT(0)
+#define RP4_OOB_DISCONNECT	BIT(1)
+#define RP4_OOB_IRQ		BIT(2)
+
+static bool rp4_oob_hpd = true;
+module_param_named(oob_hpd, rp4_oob_hpd, bool, 0644);
+MODULE_PARM_DESC(oob_hpd, "rp4pro: take DP HPD from the USB-C alt mode (default 1)");
+
+static DEFINE_SPINLOCK(rp4_oob_lock);
+static unsigned long rp4_oob_pending;
+static bool rp4_oob_hpd_high;
+
+static void mtk_dp_rp4_oob_work(struct work_struct *work)
+{
+	unsigned long pending, flags;
+
+	spin_lock_irqsave(&rp4_oob_lock, flags);
+	pending = rp4_oob_pending;
+	rp4_oob_pending = 0;
+	spin_unlock_irqrestore(&rp4_oob_lock, flags);
+
+	if (pending & RP4_OOB_DISCONNECT)
+		mtk_dp_SWInterruptSet(HPD_DISCONNECT);
+	if (pending & RP4_OOB_CONNECT)
+		mtk_dp_SWInterruptSet(HPD_CONNECT);
+	if (pending & RP4_OOB_IRQ)
+		mtk_dp_SWInterruptSet(HPD_INT_EVNET);
+}
+static DECLARE_DELAYED_WORK(rp4_oob_dwork, mtk_dp_rp4_oob_work);
+
+static void mtk_dp_oob_hotplug_event(struct drm_connector *conn,
+				     enum drm_connector_status status)
+{
+	bool high = status == connector_status_connected;
+	unsigned long delay = 0, flags;
+	bool kick = true;
+	const char *what;
+
+	if (!rp4_oob_hpd) {
+		DPTXMSG("rp4pro: USB-C HPD %s ignored (oob_hpd=0)\n",
+			high ? "high" : "low");
+		return;
+	}
+	spin_lock_irqsave(&rp4_oob_lock, flags);
+	if (high && !rp4_oob_hpd_high) {
+		rp4_oob_pending |= RP4_OOB_CONNECT;
+		rp4_oob_hpd_high = true;
+		delay = msecs_to_jiffies(RP4_OOB_CONNECT_MS);
+		what = "high: connect";
+	} else if (high) {
+		if (rp4_oob_pending & RP4_OOB_CONNECT) {
+			kick = false;	/* the pending connect does it all */
+			what = "high again (connect pending)";
+		} else {
+			rp4_oob_pending |= RP4_OOB_IRQ;
+			what = "high again (IRQ_HPD)";
+		}
+	} else if (rp4_oob_hpd_high) {
+		rp4_oob_pending &= ~(RP4_OOB_CONNECT | RP4_OOB_IRQ);
+		rp4_oob_pending |= RP4_OOB_DISCONNECT;
+		rp4_oob_hpd_high = false;
+		what = "low: disconnect";
+	} else {
+		kick = false;
+		what = "low (already low)";
+	}
+	spin_unlock_irqrestore(&rp4_oob_lock, flags);
+	DPTXMSG("rp4pro: USB-C HPD %s\n", what);
+	if (kick)
+		mod_delayed_work(system_wq, &rp4_oob_dwork, delay);
+}
+
 static const struct drm_connector_funcs mtk_dp_connector_funcs = {
+	.oob_hotplug_event = mtk_dp_oob_hotplug_event,
 	.detect = mtk_dp_conn_detect,
 	.fill_modes = drm_helper_probe_single_connector_modes,
 	.destroy = mtk_dp_conn_destroy,
@@ -4112,9 +4200,16 @@ static int mtk_dp_bind(struct device *dev, struct device *master, void *data)
 	}
 	mtk_dp->drm_dev = drm;
 	DPTXDBG("%s, %d, mtk_dp 0x%p\n", __func__, __LINE__, mtk_dp);
+	/*
+	 * rp4pro (S4): the USB-C connector's "displayport" phandle names this
+	 * node; typec_displayport finds the connector by it.
+	 */
+	mtk_dp->conn.fwnode = fwnode_handle_get(dev_fwnode(dev));
 	ret = drm_connector_init(drm, &mtk_dp->conn, &mtk_dp_connector_funcs,
 		DRM_MODE_CONNECTOR_DisplayPort);
 	if (ret) {
+		fwnode_handle_put(mtk_dp->conn.fwnode);
+		mtk_dp->conn.fwnode = NULL;
 		dev_err(mtk_dp->dev, "rp4pro: DP connector init failed (%d): no DP connector, main display unaffected\n",
 			ret);
 		mtk_dp->drm_dev = NULL;
