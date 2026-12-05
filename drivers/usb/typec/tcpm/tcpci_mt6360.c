@@ -70,6 +70,26 @@ static int mt6360_tcpc_init(struct tcpci *tcpci, struct tcpci_data *tdata)
 	struct regmap *regmap = tdata->regmap;
 	int ret;
 
+	/*
+	 * rp4pro (34dp3, diagnostic): on a re-init (tcpci_irq() read
+	 * POWER_STATUS_MASK = 0xff and called tcpm_tcpc_reset()) log the TCPC
+	 * registers before the software reset below clears them: whether the
+	 * chip really reset (ALERT_MASK 0x007f, POWER_CTRL 0x70, MODECTRL2 0x7a,
+	 * I2CTORST 0x8f back at their defaults) and what CC, VBUS and the fault
+	 * status showed.  Reads only.
+	 */
+	if (mti->irq_ready) {
+		u8 r[16];
+		unsigned int m2 = 0, to = 0;
+
+		if (!regmap_raw_read(regmap, TCPC_ALERT, r, sizeof(r))) {
+			regmap_read(regmap, MT6360_REG_MODECTRL2, &m2);
+			regmap_read(regmap, MT6360_REG_I2CTORST, &to);
+			dev_info(mti->dev, "TCPC re-init: before reset 10-1f %16ph, 8f %02x bf %02x\n",
+				 r, m2, to);
+		}
+	}
+
 	ret = regmap_write(regmap, MT6360_REG_SWRESET, 0x01);
 	if (ret)
 		return ret;
