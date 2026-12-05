@@ -53,6 +53,7 @@ struct pwm_fan_ctx {
 	struct timer_list rpm_timer;
 
 	unsigned int pwm_value;
+	unsigned int user_pwm;
 	unsigned int pwm_fan_state;
 	unsigned int pwm_fan_max_state;
 	unsigned int *pwm_fan_cooling_levels;
@@ -250,15 +251,24 @@ static int set_pwm(struct pwm_fan_ctx *ctx, unsigned long pwm)
 	return ret;
 }
 
-static void pwm_fan_update_state(struct pwm_fan_ctx *ctx, unsigned long pwm)
+/*
+ * rp4pro local: the duty is max(pwm1 from userspace, cooling floor).  The
+ * cooling state belongs to the thermal core alone: a pwm1 write no longer
+ * moves it, and state 0 adds no floor, so userspace owns the fan below the
+ * first bound trip; state N > 0 holds the duty at cooling-levels[N] or more
+ * (a pwm1 write cannot lower it), and when the trip clears the duty returns
+ * to the last pwm1 value.  pwm1 starts at cooling-levels[0], the boot default.
+ * Called with ctx->lock held.
+ */
+static int pwm_fan_apply(struct pwm_fan_ctx *ctx)
 {
-	int i;
+	unsigned long pwm = ctx->user_pwm;
 
-	for (i = 0; i < ctx->pwm_fan_max_state; ++i)
-		if (pwm < ctx->pwm_fan_cooling_levels[i + 1])
-			break;
+	if (ctx->pwm_fan_cooling_levels && ctx->pwm_fan_state)
+		pwm = max_t(unsigned long, pwm,
+			    ctx->pwm_fan_cooling_levels[ctx->pwm_fan_state]);
 
-	ctx->pwm_fan_state = i;
+	return __set_pwm(ctx, pwm);
 }
 
 static int pwm_fan_update_enable(struct pwm_fan_ctx *ctx, long val)
@@ -282,7 +292,6 @@ static int pwm_fan_update_enable(struct pwm_fan_ctx *ctx, long val)
 			ret = pwm_fan_switch_power(ctx, false);
 		if (ret)
 			ctx->enable_mode = old_val;
-		pwm_fan_update_state(ctx, 0);
 	} else {
 		/*
 		 * Change PWM and/or regulator state if currently disabled
@@ -299,7 +308,6 @@ static int pwm_fan_update_enable(struct pwm_fan_ctx *ctx, long val)
 
 			pwm_apply_might_sleep(ctx->pwm, state);
 			pwm_fan_switch_power(ctx, enable_regulator);
-			pwm_fan_update_state(ctx, 0);
 		}
 	}
 out:
@@ -318,10 +326,12 @@ static int pwm_fan_write(struct device *dev, enum hwmon_sensor_types type,
 	case hwmon_pwm_input:
 		if (val < 0 || val > MAX_PWM)
 			return -EINVAL;
-		ret = set_pwm(ctx, val);
+		mutex_lock(&ctx->lock);
+		ctx->user_pwm = val;
+		ret = pwm_fan_apply(ctx);
+		mutex_unlock(&ctx->lock);
 		if (ret)
 			return ret;
-		pwm_fan_update_state(ctx, val);
 		break;
 	case hwmon_pwm_enable:
 		if (val < 0 || val > 3)
@@ -415,6 +425,7 @@ static int
 pwm_fan_set_cur_state(struct thermal_cooling_device *cdev, unsigned long state)
 {
 	struct pwm_fan_ctx *ctx = cdev->devdata;
+	unsigned int old_state;
 	int ret;
 
 	if (!ctx || (state > ctx->pwm_fan_max_state))
@@ -423,13 +434,15 @@ pwm_fan_set_cur_state(struct thermal_cooling_device *cdev, unsigned long state)
 	if (state == ctx->pwm_fan_state)
 		return 0;
 
-	ret = set_pwm(ctx, ctx->pwm_fan_cooling_levels[state]);
-	if (ret) {
-		dev_err(&cdev->device, "Cannot set pwm!\n");
-		return ret;
-	}
-
+	mutex_lock(&ctx->lock);
+	old_state = ctx->pwm_fan_state;
 	ctx->pwm_fan_state = state;
+	ret = pwm_fan_apply(ctx);
+	if (ret)
+		ctx->pwm_fan_state = old_state;
+	mutex_unlock(&ctx->lock);
+	if (ret)
+		dev_err(&cdev->device, "Cannot set pwm!\n");
 
 	return ret;
 }
@@ -562,10 +575,13 @@ static int pwm_fan_probe(struct platform_device *pdev)
 		return ret;
 
 	/* use maximum cooling level if provided */
-	if (ctx->pwm_fan_cooling_levels)
+	if (ctx->pwm_fan_cooling_levels) {
 		initial_pwm = ctx->pwm_fan_cooling_levels[ctx->pwm_fan_max_state];
-	else
+		ctx->user_pwm = ctx->pwm_fan_cooling_levels[0];
+	} else {
 		initial_pwm = MAX_PWM;
+		ctx->user_pwm = MAX_PWM;
+	}
 
 	/*
 	 * Set duty cycle to maximum allowed and enable PWM output as well as
@@ -702,6 +718,9 @@ static int pwm_fan_probe(struct platform_device *pdev)
 		}
 		ctx->cdev = cdev;
 	}
+
+	dev_info(dev, "rp4pro: duty = max(pwm1, cooling floor), pwm1 %u at boot, full until a thermal zone binds\n",
+		 ctx->user_pwm);
 
 	return 0;
 }

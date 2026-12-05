@@ -19,9 +19,19 @@
  *  - PWM frequency UNK; 40 us (25 kHz) is the usual 4-wire fan rate and
  *    matches 13 MHz / 520 [INF].
  *
- * Linux: pwm-fan with GPIO18 as a fixed regulator ("fan-supply") and
- * cooling levels off / 30 % / 55 % / 100 %, bound with active trips to the
- * four big-core LVTS zones at 50 / 60 / 70 C (5 C hysteresis).
+ * Linux: pwm-fan with GPIO18 as a fixed regulator ("fan-supply").  As on
+ * stock, the fan does not follow the die sensors (they jump ~40 C within
+ * seconds, so die-driven trips switched the fan off / full / off;
+ * research/fan-thermal.md d1):
+ *  - cooling state 0 = 77 (30 %, stock QUIET) is the boot duty and adds no
+ *    floor: userspace sets pwm1 to any level (off 0, QUIET 77, SPORT 128,
+ *    CUSTOM 182) and the kernel leaves it alone (pwm-fan rp4pro change:
+ *    duty = max(pwm1, cooling floor));
+ *  - one emergency active trip per cpu-big and gpu zone at 90 C (20 C
+ *    hysteresis, released below 70 C) maps to state 3 = 255 (full); then
+ *    the duty returns to the last pwm1 value.
+ * Levels 128 / 191 (SPORT 50 %, stock SMART top 75 %) are reachable through
+ * the cooling device's cur_state; no trip uses them.
  */
 
 / {
@@ -36,8 +46,8 @@
 		compatible = "pwm-fan";
 		pwms = <&fan_pwm 1 40000>;	/* PWM_1, 40 us */
 		fan-supply = <&fan_vdd>;
-		/* 0..255: off, 30 % (stock QUIET), 55 %, 100 % */
-		cooling-levels = <0 77 140 255>;
+		/* 0..255: 30 % (stock QUIET, boot), 50 % (SPORT), 75 %, 100 % */
+		cooling-levels = <77 128 191 255>;
 		#cooling-cells = <2>;
 	};
 };
@@ -68,149 +78,61 @@ fan_pwm: &{/pwm@11006000} {
 };
 
 &{/thermal-zones/cpu-big0-thermal/trips} {
-	cpu_big0_fan_low: trip-fan-low {
-		temperature = <50000>;
-		hysteresis = <5000>;
-		type = "active";
-	};
-
-	cpu_big0_fan_mid: trip-fan-mid {
-		temperature = <60000>;
-		hysteresis = <5000>;
-		type = "active";
-	};
-
-	cpu_big0_fan_full: trip-fan-full {
-		temperature = <70000>;
-		hysteresis = <5000>;
+	cpu_big0_fan_emergency: trip-fan-emergency {
+		temperature = <90000>;
+		hysteresis = <20000>;
 		type = "active";
 	};
 };
 
 &{/thermal-zones/cpu-big0-thermal/cooling-maps} {
-	map-fan-low {
-		trip = <&cpu_big0_fan_low>;
-		cooling-device = <&fan 1 1>;
-	};
-
-	map-fan-mid {
-		trip = <&cpu_big0_fan_mid>;
-		cooling-device = <&fan 2 2>;
-	};
-
-	map-fan-full {
-		trip = <&cpu_big0_fan_full>;
+	map-fan-emergency {
+		trip = <&cpu_big0_fan_emergency>;
 		cooling-device = <&fan 3 3>;
 	};
 };
 
 &{/thermal-zones/cpu-big1-thermal/trips} {
-	cpu_big1_fan_low: trip-fan-low {
-		temperature = <50000>;
-		hysteresis = <5000>;
-		type = "active";
-	};
-
-	cpu_big1_fan_mid: trip-fan-mid {
-		temperature = <60000>;
-		hysteresis = <5000>;
-		type = "active";
-	};
-
-	cpu_big1_fan_full: trip-fan-full {
-		temperature = <70000>;
-		hysteresis = <5000>;
+	cpu_big1_fan_emergency: trip-fan-emergency {
+		temperature = <90000>;
+		hysteresis = <20000>;
 		type = "active";
 	};
 };
 
 &{/thermal-zones/cpu-big1-thermal/cooling-maps} {
-	map-fan-low {
-		trip = <&cpu_big1_fan_low>;
-		cooling-device = <&fan 1 1>;
-	};
-
-	map-fan-mid {
-		trip = <&cpu_big1_fan_mid>;
-		cooling-device = <&fan 2 2>;
-	};
-
-	map-fan-full {
-		trip = <&cpu_big1_fan_full>;
+	map-fan-emergency {
+		trip = <&cpu_big1_fan_emergency>;
 		cooling-device = <&fan 3 3>;
 	};
 };
 
 &{/thermal-zones/cpu-big2-thermal/trips} {
-	cpu_big2_fan_low: trip-fan-low {
-		temperature = <50000>;
-		hysteresis = <5000>;
-		type = "active";
-	};
-
-	cpu_big2_fan_mid: trip-fan-mid {
-		temperature = <60000>;
-		hysteresis = <5000>;
-		type = "active";
-	};
-
-	cpu_big2_fan_full: trip-fan-full {
-		temperature = <70000>;
-		hysteresis = <5000>;
+	cpu_big2_fan_emergency: trip-fan-emergency {
+		temperature = <90000>;
+		hysteresis = <20000>;
 		type = "active";
 	};
 };
 
 &{/thermal-zones/cpu-big2-thermal/cooling-maps} {
-	map-fan-low {
-		trip = <&cpu_big2_fan_low>;
-		cooling-device = <&fan 1 1>;
-	};
-
-	map-fan-mid {
-		trip = <&cpu_big2_fan_mid>;
-		cooling-device = <&fan 2 2>;
-	};
-
-	map-fan-full {
-		trip = <&cpu_big2_fan_full>;
+	map-fan-emergency {
+		trip = <&cpu_big2_fan_emergency>;
 		cooling-device = <&fan 3 3>;
 	};
 };
 
 &{/thermal-zones/cpu-big3-thermal/trips} {
-	cpu_big3_fan_low: trip-fan-low {
-		temperature = <50000>;
-		hysteresis = <5000>;
-		type = "active";
-	};
-
-	cpu_big3_fan_mid: trip-fan-mid {
-		temperature = <60000>;
-		hysteresis = <5000>;
-		type = "active";
-	};
-
-	cpu_big3_fan_full: trip-fan-full {
-		temperature = <70000>;
-		hysteresis = <5000>;
+	cpu_big3_fan_emergency: trip-fan-emergency {
+		temperature = <90000>;
+		hysteresis = <20000>;
 		type = "active";
 	};
 };
 
 &{/thermal-zones/cpu-big3-thermal/cooling-maps} {
-	map-fan-low {
-		trip = <&cpu_big3_fan_low>;
-		cooling-device = <&fan 1 1>;
-	};
-
-	map-fan-mid {
-		trip = <&cpu_big3_fan_mid>;
-		cooling-device = <&fan 2 2>;
-	};
-
-	map-fan-full {
-		trip = <&cpu_big3_fan_full>;
+	map-fan-emergency {
+		trip = <&cpu_big3_fan_emergency>;
 		cooling-device = <&fan 3 3>;
 	};
 };
