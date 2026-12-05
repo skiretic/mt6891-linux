@@ -263,8 +263,12 @@ static u16 eem_tbl[NR_DVFS * NR_FREQ][4];
 static const u16 (*opp_tbl)[4] = fy_26g26g;
 static char eem_apply_state[128] = "not requested (eem != 2)";
 
-/* the driver's own limits for a calibrated table (svs-eem.md s3.1.2) */
-#define EEM_MAX_DROP_STEPS	16	/* 100 mV under nominal */
+/*
+ * the driver's own limits for a calibrated table (svs-eem.md s3.1.2); image
+ * 31: 200 mV under nominal, a sanity bound against nonsense only (stock has
+ * no such rule and runs this unit 106-181 mV under nominal, FINDINGS P46)
+ */
+#define EEM_MAX_DROP_STEPS	32	/* 200 mV under nominal */
 #define EEM_FLOOR_VOLT		60000	/* 600 mV, 10 uV units */
 
 /* CCI_26G26G: CCI OPP index for (LL/L/B max index, row), 2 modes x 16 rows */
@@ -1232,7 +1236,7 @@ static void mcupm_debugfs(struct mcupm_cpufreq *m)
 /*
  * 28a: index (dvfs * NR_FREQ + opp) of the first calibrated vproc that breaks
  * a rule against fy_26g26g, -1 when all 64 pass: <= nominal, at most
- * EEM_MAX_DROP_STEPS under it, >= 600 mV, inside the vendor vproc range,
+ * EEM_MAX_DROP_STEPS (200 mV) under it, >= 600 mV, inside the vendor vproc range,
  * non-rising toward the faster OPPs within the domain.
  */
 static int eem_tbl_check(const u16 *v)
