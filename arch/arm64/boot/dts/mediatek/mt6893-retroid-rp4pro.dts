@@ -738,6 +738,56 @@
 	};
 };
 
+/* ------------------------------------------------------- i2c3 (SGM41513 read) */
+
+/*
+ * i2c3 @11cb0000: the bus of the second charger, SGM41513 at 0x1a (stock
+ * live.dts sgm4151x-charger@1a, driver sgm41513; also a "mediatek,nfc"
+ * placeholder at 0x08 with no driver).  Enabled for READS FROM USERSPACE
+ * ONLY (/dev/i2c-N, i2cget/i2cdump): there is deliberately NO child node,
+ * so no driver binds to 0x1a and the kernel never addresses the chip.
+ * The adapter has no I2C class, so no detect() scan runs on it either.
+ * The charger's enable pin GPIO127 (nCE) and its IRQ GPIO5 are NOT
+ * described here: both stay exactly as the boot loaders left them.
+ * research/charging.md s3 step 0.
+ *
+ * Clocks as stock (live.dts i2c3: <imp_iic_wrap_e 0>, <infracfg_ao APDMA>)
+ * and mainline MT8192 (imp_iic_wrap_e I2C3 + AP_DMA): the IIC_WRAP_E gate
+ * of AP_I2C3 is the main clock.  mt6893.dtsi's infra_ao I2C3 gate stays
+ * on too ("arb", only enabled around transfers): whichever of the two
+ * gates the controller is on while the bus is used.
+ *
+ * Pins: GPIO160 = SCL3, GPIO161 = SDA3 (function 1); the preloader
+ * gpio_init table sets both to mode 1 with pull-up (dtbo_a_0.dts
+ * gpio_init_default), stock has no pinctrl state for i2c3.  Claimed here
+ * with the pad recipe proven on i2c0 (same PU/PD/RSEL + DRV_ADV pad type):
+ * RSEL 3 + 1000 uA, so the bus does not depend on boot-loader pad state
+ * and DRV_ADV is not cleared (research/touch.md s11).
+ * 100 kHz (stock 400 kHz; the SGM41513 supports 100 and 400 kHz): reads
+ * only, the slower clock gives the most margin.
+ */
+&pio {
+	i2c3_pins: i2c3-pins {
+		pins-bus {
+			/* GPIO160 = SCL3, GPIO161 = SDA3 (function 1) */
+			pinmux = <0xa001>, <0xa101>;
+			bias-pull-up = <MTK_PULL_SET_RSEL_011>;
+			drive-strength-microamp = <1000>;
+		};
+	};
+};
+
+&i2c3 {
+	status = "okay";
+	clock-frequency = <100000>;
+	clocks = <&imp_iic_wrap_e CLK_IMP_IIC_WRAP_E_AP_I2C3>,
+		 <&infracfg_ao CLK_INFRA_AO_APDMA>,
+		 <&infracfg_ao CLK_INFRA_AO_I2C3>;
+	clock-names = "main", "dma", "arb";
+	pinctrl-names = "default";
+	pinctrl-0 = <&i2c3_pins>;
+};
+
 /* ------------------------------------------------------------ CPU idle / suspend */
 
 /*
