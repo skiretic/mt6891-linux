@@ -4554,6 +4554,37 @@ static void mtk_drm_init_dummy_table(struct mtk_drm_private *priv)
 
 
 
+/*
+ * rp4pro: create the external CRTC only if every component of its path is
+ * bound (a DP_INTF/OVL2_2L/RDMA4 that failed to probe registers an empty
+ * component and no ddp comp); mtk_drm_crtc_create() would otherwise fail the
+ * whole DRM bind with -ENODEV.
+ */
+static bool rp4pro_path_bound(struct drm_device *drm,
+			      const struct mtk_crtc_path_data *path_data)
+{
+	struct mtk_drm_private *priv = drm->dev_private;
+	enum mtk_ddp_comp_id comp_id;
+	int i, j, p_mode;
+
+	if (!path_data)
+		return false;
+	for_each_comp_id_in_path_data(comp_id, path_data, i, j, p_mode) {
+		if (comp_id < 0 || comp_id >= DDP_COMPONENT_ID_MAX)
+			return false;
+		if (mtk_ddp_comp_get_type(comp_id) == MTK_DISP_VIRTUAL)
+			continue;
+		if (!priv->comp_node[comp_id])
+			return false;	/* disabled in DT: crtc_create skips it */
+		if (!priv->ddp_comp[comp_id]) {
+			dev_err(drm->dev, "rp4pro: external CRTC: component %d enabled but not bound: not created\n",
+				comp_id);
+			return false;
+		}
+	}
+	return true;
+}
+
 static int mtk_drm_kms_init(struct drm_device *drm)
 {
 	struct mtk_drm_private *private = drm->dev_private;
@@ -4622,14 +4653,26 @@ static int mtk_drm_kms_init(struct drm_device *drm)
 		/* ... and OVL1 -> COLOR1 -> GAMMA -> RDMA1 -> DPI0. */
 		if (of_property_read_bool(private->mmsys_dev->of_node, "enable_ext_alter_path"))
 			ret = mtk_drm_crtc_create(drm, private->data->ext_alter_path_data);
-		else
+		else if (rp4pro_path_bound(drm, private->data->ext_path_data))
 			ret = mtk_drm_crtc_create(drm, private->data->ext_path_data);
-		if (ret < 0)
-			goto err_component_unbind;
+		else
+			ret = 0;
+		if (ret < 0) {
+			/*
+			 * rp4pro: the external (DP) CRTC is optional; a
+			 * failure here keeps the built-in panel's CRTC0.
+			 */
+			dev_err(drm->dev, "rp4pro: external CRTC not created (%d): built-in panel only\n",
+				ret);
+			ret = 0;
+		}
 
-		ret = mtk_drm_crtc_create(drm, private->data->third_path_data);
-		if (ret < 0)
-			goto err_component_unbind;
+		/*
+		 * rp4pro: no third (writeback, OVL2_2L -> WDMA0) CRTC: it shares
+		 * OVL2_2L with the DP CRTC and was never created before image
+		 * 34dp (OVL2_2L was disabled), so CRTC0/CRTC1 are all there is.
+		 */
+		DDPMSG("rp4pro: third (writeback) CRTC not created\n");
 	}
 
 	/* Use OVL device for all DMA memory allocations */
@@ -6034,9 +6077,20 @@ static struct platform_driver mtk_drm_platform_driver = {
 		},
 };
 
+/* rp4pro: defined in mtk_dp_intf.c / mtk_dp.c, declared here (not in
+ * mtk_drm_drv.h, which the panel path objects include) */
+extern struct platform_driver mtk_dp_intf_driver;
+extern struct platform_driver mtk_dp_tx_driver;
+
 static struct platform_driver *const mtk_drm_drivers[] = {
 	&mtk_drm_platform_driver,
 	&mtk_ddp_driver,
+	/*
+	 * rp4pro (image 34dp): DP_INTF0 before the OVL / RDMA drivers: its
+	 * probe switches the OVL2_2L / RDMA4 gates on before their probes
+	 * write those engines' registers (mtk_dp_intf.c).
+	 */
+	&mtk_dp_intf_driver,
 	&mtk_disp_tdshp_driver,
 	&mtk_disp_color_driver,
 	&mtk_disp_ccorr_driver,
@@ -6066,7 +6120,9 @@ static struct platform_driver *const mtk_drm_drivers[] = {
 	&mtk_disp_dlo_async_driver,
 	&mtk_disp_dli_async_driver,
 	&mtk_mmlsys_bypass_driver,
-	&mtk_disp_merge_driver
+	&mtk_disp_merge_driver,
+	/* rp4pro: USB-C DisplayPort TX (image 34dp) */
+	&mtk_dp_tx_driver
 };
 
 static int __init mtk_drm_init(void)

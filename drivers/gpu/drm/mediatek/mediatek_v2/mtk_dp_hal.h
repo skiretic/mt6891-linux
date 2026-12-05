@@ -266,6 +266,9 @@ void mhal_DPTx_SetChunkSize(struct mtk_dp *mtk_dp,
 	BYTE hde_last_num, BYTE hde_num_even);
 void mhal_DPTx_InitialSetting(struct mtk_dp *mtk_dp);
 void mhal_DPTx_Set_Efuse_Value(struct mtk_dp *mtk_dp);
+/* rp4pro (mtk_dp.c): MT6885-family DPTX, LK devinfo eFuse word 114 */
+bool mtk_dp_rp4_is_mt6885(void);
+u32 mtk_dp_rp4_efuse(void);
 void mhal_DPTx_VideoMuteSW(struct mtk_dp *mtk_dp, bool bENABLE);
 void mhal_DPTx_VideoMute(struct mtk_dp *mtk_dp, bool bENABLE);
 void mhal_DPTx_AudioMute(struct mtk_dp *mtk_dp, bool bENABLE);

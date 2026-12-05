@@ -4,6 +4,7 @@
  */
 
 #include <linux/clk.h>
+#include <linux/clk-provider.h>
 #include <linux/component.h>
 #include <linux/of_device.h>
 #include <linux/of_address.h>
@@ -254,6 +255,21 @@ static const struct mtk_dp_intf_video_clock mt6895_dp_intf_video_clock = {
 	.resolution_cfg = mt6895_resolution_cfg,
 	.con0_reg = 0x248,
 	.con1_reg = 0x24C
+};
+
+/*
+ * rp4pro: MT6885/MT6893 (the handheld).  TVDPLL is CON0 0x380 / CON1 0x384 of
+ * apmixedsys @1000c000 ("mediatek,apmixed"), as in the MT6885 4.19 driver
+ * (mtk_dp_inf_video_clock writes 0x384 / 0x380).  Its per-resolution source
+ * and CON1 values equal the mt6895 table for every mode 4.19 has (640x480,
+ * 1280x720, 1920x1080, 1080x2460, 1920x1200, 3840x2160@30); the mt6885 data
+ * pointed at the MT6983 table and apmixed node, which do not exist here.
+ */
+static const struct mtk_dp_intf_video_clock mt6885_dp_intf_video_clock = {
+	.compatible = "mediatek,apmixed",
+	.resolution_cfg = mt6895_resolution_cfg,
+	.con0_reg = 0x380,
+	.con1_reg = 0x384
 };
 
 static const struct mtk_dp_intf_video_clock mt6983_dp_intf_video_clock = {
@@ -508,6 +524,10 @@ void mtk_dp_inf_video_clock(struct mtk_dp_intf *dp_intf)
 
 void mhal_DPTx_VideoClock(bool enable, int resolution)
 {
+	if (!g_dp_intf) {	/* rp4pro: DP_INTF did not probe */
+		DDPPR_ERR("%s: no dp_intf\n", __func__);
+		return;
+	}
 	if (enable) {
 		g_dp_intf->res = resolution;
 		mtk_dp_inf_video_clock(g_dp_intf);
@@ -811,7 +831,7 @@ static const struct component_ops mtk_dp_intf_component_ops = {
 	.unbind = mtk_dp_intf_unbind,
 };
 
-static int mtk_dp_intf_probe(struct platform_device *pdev)
+static int mtk_dp_intf_probe_real(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
 	struct mtk_dp_intf *dp_intf;
@@ -937,6 +957,82 @@ static int mtk_dp_intf_probe(struct platform_device *pdev)
 	return ret;
 }
 
+/*
+ * rp4pro: the DRM master waits for every enabled display component.  A
+ * DP_INTF that cannot probe must not keep the built-in panel from binding:
+ * after a hard failure, register an empty component (no ddp comp, so the
+ * external CRTC is not created).  Only -EPROBE_DEFER is passed on.
+ */
+static int mtk_dp_intf_empty_bind(struct device *dev, struct device *master,
+				  void *data)
+{
+	dev_err(dev, "rp4pro: DP_INTF not usable: no external CRTC, main display unaffected\n");
+	return 0;
+}
+
+static void mtk_dp_intf_empty_unbind(struct device *dev,
+				     struct device *master, void *data)
+{
+}
+
+static const struct component_ops mtk_dp_intf_empty_ops = {
+	.bind = mtk_dp_intf_empty_bind,
+	.unbind = mtk_dp_intf_empty_unbind,
+};
+
+/*
+ * rp4pro: the OVL and RDMA probes write their interrupt registers at once
+ * (mtk_disp_ovl_probe / mtk_disp_rdma_probe), and LK leaves the RDMA4 gate
+ * off (clk_summary on image 26: mm_disp_rdma4 hardware-enabled N).  This
+ * driver is registered before them (mtk_drm_drivers[]) and switches the
+ * OVL2_2L / RDMA4 gates on first, for good: no access to a gated engine.
+ */
+static int mtk_dp_intf_rp4_ungate(struct device *dev)
+{
+	static const char *const names[] = { "ovl2_2l", "rdma4" };
+	struct clk *clk;
+	bool was;
+	int i;
+
+	for (i = 0; i < ARRAY_SIZE(names); i++) {
+		clk = devm_clk_get_optional(dev, names[i]);
+		if (IS_ERR(clk)) {
+			if (PTR_ERR(clk) == -EPROBE_DEFER)
+				return -EPROBE_DEFER;
+			dev_err(dev, "rp4pro: %s gate clock: %ld\n", names[i],
+				PTR_ERR(clk));
+			continue;
+		}
+		if (!clk) {
+			dev_err(dev, "rp4pro: no %s gate clock in DT\n", names[i]);
+			continue;
+		}
+		was = __clk_is_enabled(clk);
+		if (clk_prepare_enable(clk))
+			dev_err(dev, "rp4pro: %s gate clock enable failed\n", names[i]);
+		else
+			dev_info(dev, "rp4pro: %s gate on (hardware state before: %s), kept on\n",
+				 names[i], was ? "on" : "off");
+	}
+	return 0;
+}
+
+static int mtk_dp_intf_probe(struct platform_device *pdev)
+{
+	int ret = mtk_dp_intf_rp4_ungate(&pdev->dev);
+
+	if (ret)
+		return ret;
+	ret = mtk_dp_intf_probe_real(pdev);
+
+	if (!ret || ret == -EPROBE_DEFER)
+		return ret;
+	dev_err(&pdev->dev, "rp4pro: DP_INTF probe failed (%d): adding an empty component\n",
+		ret);
+	platform_set_drvdata(pdev, NULL);
+	return component_add(&pdev->dev, &mtk_dp_intf_empty_ops);
+}
+
 static void mtk_dp_intf_remove(struct platform_device *pdev)
 {
 	component_del(&pdev->dev, &mtk_dp_intf_component_ops);
@@ -999,7 +1095,7 @@ static const struct mtk_dp_intf_driver_data mt6885_dp_intf_driver_data = {
 	.reg_cmdq_ofs = 0x200,
 	.poll_for_idle = mtk_dp_intf_poll_for_idle,
 	.irq_handler = mtk_dp_intf_irq_status,
-	.video_clock_cfg = &mt6983_dp_intf_video_clock,
+	.video_clock_cfg = &mt6885_dp_intf_video_clock,	/* rp4pro */
 };
 static const struct mtk_dp_intf_driver_data mt6895_dp_intf_driver_data = {
 	.reg_cmdq_ofs = 0x200,
