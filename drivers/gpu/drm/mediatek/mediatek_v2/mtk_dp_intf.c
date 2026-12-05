@@ -1039,7 +1039,7 @@ static const u16 rp4_ovl_rng[][2] = { {0x000, 0x0c0}, {0x240, 0x250}, {0xf40, 0x
 static const u16 rp4_rdma_rng[][2] = { {0x000, 0x0b0}, {0x100, 0x130}, {0xf00, 0xf20}, {0, 0} };
 static const u16 rp4_mmsys_rng[][2] = { {0x100, 0x120}, {0x1a0, 0x1b0}, {0xf20, 0xf90}, {0, 0} };
 static const u16 rp4_apmix_rng[][2] = { {0x380, 0x390}, {0, 0} };
-static const u16 rp4_larb_rng[][2] = { {0x380, 0x3c0}, {0, 0} };
+static const u16 rp4_larb_rng[][2] = { {0x380, 0x3c0}, {0, 0} };	static const u16 rp4_mutex_rng[][2] = { {0x000, 0x0c0}, {0, 0} };	/* 34dp3: EN/SOF/MOD0/MOD1 of mutex 0-4 */
 static const struct rp4_dump_blk rp4_dump_blks[] = {
 	{ "tvdpll(apmixed)", RP4_APMIXED, -1, rp4_apmix_rng },
 	{ "mmsys_config", RP4_MMSYS, -1, rp4_mmsys_rng },
@@ -1047,7 +1047,7 @@ static const struct rp4_dump_blk rp4_dump_blks[] = {
 	{ "rdma4", 0x14005000, RP4_CG(1, 10), rp4_rdma_rng },
 	{ "ovl0", 0x14000000, RP4_CG(0, 2), rp4_ovl_rng },
 	{ "ovl0_2l", 0x14001000, RP4_CG(0, 16), rp4_ovl_rng },
-	{ "rdma0", 0x14003000, RP4_CG(1, 8), rp4_rdma_rng },
+	{ "rdma0", 0x14003000, RP4_CG(1, 8), rp4_rdma_rng },	{ "disp_mutex", 0x14117000, RP4_CG(0, 19), rp4_mutex_rng },
 };
 
 static bool rp4_dump_gated(void __iomem *mm, int cg)
