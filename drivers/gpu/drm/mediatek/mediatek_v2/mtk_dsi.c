@@ -2706,6 +2706,83 @@ static void mtk_output_en_doze_switch(struct mtk_dsi *dsi)
 	dsi->doze_enabled = doze_enabled;
 }
 
+/*
+ * rp4pro: DSI half of the LK takeover (mtk_crtc_lk_takeover() in
+ * mtk_drm_crtc.c, first CRTC0 enable only).  mtk_dsi_probe() presets
+ * output_en for the video stream LK left running, so mtk_output_dsi_enable()
+ * would return early and the CRTC would reprogram OVL/RDMA/mutex under a live
+ * stream.  Stop that stream at a frame boundary instead, with CPU writes only
+ * (no GCE: the vendor DSI_STOP_VDO_MODE waits for a GCE frame-done event):
+ * wait for FRAME_DONE, command mode + DSI_START = 0, wait until the engine is
+ * idle, engine reset, interrupts off.  Then output_en = false, so
+ * the encoder enable runs the full DSI bring-up.  The panel stays adopted:
+ * drm_panel_prepare()/enable() skip a panel that is already prepared/enabled.
+ *
+ * data_rate is only computed in the clk_refcnt 0 -> 1 branch of
+ * mtk_dsi_poweron(), which the adopt path never takes, so it is still 0 here
+ * and mtk_dsi_phy_timconfig() would divide by it.  Set it from the panel
+ * params (pll_clk * 2) without touching the MIPI TX PLL, which keeps LK's rate.
+ *
+ * Clock reference: probe took one for LK's link and mtk_dsi_ddp_prepare() a
+ * second; drop probe's (2 -> 1, nothing is gated), mtk_preconfig_dsi_enable()
+ * takes it back (1 -> 2), which is the count the adopt path ends with too.
+ *
+ * Fills @buf with what LK left (registers read before the first write).
+ * Returns 0 if it stopped the link, -ENODEV if there was nothing to stop.
+ */
+int mtk_dsi_lk_takeover_stop(struct mtk_ddp_comp *comp, char *buf, int len)
+{
+	struct mtk_dsi *dsi;
+	u32 start, mode, con, inten, intsta, dbg7, wc, lc;
+	s32 idle;
+	int fd;
+
+	if (!comp || mtk_ddp_comp_get_type(comp->id) != MTK_DSI)
+		return -ENODEV;
+	dsi = container_of(comp, struct mtk_dsi, ddp_comp);
+	if (!dsi->output_en || dsi->slave_dsi)
+		return -ENODEV;
+
+	start = readl(dsi->regs + DSI_START);
+	mode = readl(dsi->regs + DSI_MODE_CTRL);
+	con = readl(dsi->regs + DSI_CON_CTRL);
+	inten = readl(dsi->regs + DSI_INTEN);
+	intsta = readl(dsi->regs + DSI_INTSTA);
+	dbg7 = readl(dsi->regs + DSI_STATE_DBG7);
+	wc = readl(dsi->regs + 0x168);	/* state8 WORD_COUNTER (mtk_dsi_dump) */
+	lc = readl(dsi->regs + 0x1c4);	/* line counter (0 on a wedged path) */
+
+	/*
+	 * Frame boundary first, as the vendor stop waits for EVENT_CMD_EOF:
+	 * FRAME_DONE latches in DSI_INTSTA with DSI_INTEN = 0 (LK leaves it 0).
+	 */
+	writel(0, dsi->regs + DSI_INTSTA);
+	for (fd = 0; fd < 50000; fd++) {
+		if (readl(dsi->regs + DSI_INTSTA) & FRAME_DONE_INT_FLAG)
+			break;
+		udelay(1);
+	}
+	writel(CMD_MODE, dsi->regs + DSI_MODE_CTRL);
+	writel(0, dsi->regs + DSI_START);
+	idle = mtk_dsi_poll_for_idle(dsi, NULL);
+	mtk_dsi_reset_engine(dsi);
+	mtk_dsi_stop(dsi);
+
+	if (!dsi->data_rate)
+		dsi->data_rate = mtk_dsi_default_rate(dsi);
+	dsi->output_en = false;
+	if (dsi->clk_refcnt > 1)
+		mtk_dsi_poweroff(dsi);
+
+	scnprintf(buf, len,
+		  "DSI0 START %#x MODE %#x CON %#x INTEN %#x INTSTA %#x DBG7 %#x WC %#x LC %#x, %s, %s, data_rate %u, clk_refcnt %d",
+		  start, mode, con, inten, intsta, dbg7, wc, lc,
+		  fd < 50000 ? "stopped after frame done" : "NO frame done in 50 ms",
+		  idle ? "idle after stop" : "NOT idle after 100 ms",
+		  dsi->data_rate, dsi->clk_refcnt);
+	return 0;
+}
+
 static int mtk_preconfig_dsi_enable(struct mtk_dsi *dsi)
 {
 	int ret;

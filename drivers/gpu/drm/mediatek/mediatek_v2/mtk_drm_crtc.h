@@ -1065,4 +1065,6 @@ int mtk_drm_ioctl_set_pq_caps(struct drm_device *dev, void *data,
 void mtk_crtc_prepare_instr(struct drm_crtc *crtc);
 unsigned int check_dsi_underrun_event(void);
 void clear_dsi_underrun_event(void);
+/* rp4pro: mtk_dsi.c, used by the LK takeover in mtk_drm_crtc_enable() */
+int mtk_dsi_lk_takeover_stop(struct mtk_ddp_comp *comp, char *buf, int len);
 #endif /* MTK_DRM_CRTC_H */
