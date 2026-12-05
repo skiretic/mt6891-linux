@@ -96,5 +96,3 @@ ccflags-y += -DNOT_SUPPORT_CABC_HW
 ccflags-y += -DDISP_MDP_COLOR_ON
 ccflags-y += -DCCORR_SUPPORT
 
-# one vendor helper uses floating point; arm64 builds are -mgeneral-regs-only
-CFLAGS_REMOVE_mtk_drm_crtc.o := -mgeneral-regs-only

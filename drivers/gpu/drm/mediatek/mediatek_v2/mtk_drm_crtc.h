@@ -626,7 +626,10 @@ struct mtk_cwb_info {
 
 #define MSYNC_MAX_RECORD 5
 #define MSYNC_LOWFRAME_THRESHOLD 3
-#define MSYNC_MIN_FPS 46.1
+/* 46.1 fps, in tenths: the kernel has no floating point (-mgeneral-regs-only) */
+#define MSYNC_MIN_FPS_X10 461
+/* longest frame time at that rate, ns: floor(1e9 / 46.1) = 21691973 */
+#define MSYNC_MIN_FPS_FRAME_NS (10ULL * 1000 * 1000 * 1000 / MSYNC_MIN_FPS_X10)
 
 enum MSYNC_RECORD_TYPE {
 	INVALID,
