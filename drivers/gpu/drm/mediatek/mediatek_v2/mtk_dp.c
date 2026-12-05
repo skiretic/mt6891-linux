@@ -4092,7 +4092,12 @@ EXPORT_SYMBOL_GPL(mtk_dp_SWInterruptSet);
  *                            instead of the display pipeline (takes effect at
  *                            the next connect; the DRM connector then stays
  *                            "disconnected" so no compositor uses it).
+ *   "pattern640"             the same at 640x480@60 (34dp2: the mode the fbdev
+ *                            clone used on 34dp, DPTX + TVDPLL alone).
+ *   "regs" / "larb"          34dp2: read-only register dump of the external
+ *                            path / the SMI larb MMU bits (mtk_dp_intf.c).
  */
+void mtk_dp_intf_rp4_dump(bool larb);	/* mtk_dp_intf.c */
 static ssize_t rp4_dp_show(struct device *dev, struct device_attribute *attr,
 			   char *buf)
 {
@@ -4137,6 +4142,12 @@ static ssize_t rp4_dp_store(struct device *dev, struct device_attribute *attr,
 		mdrv_DPTx_PatternSet(true, SINK_1920_1080);
 	else if (sysfs_streq(buf, "nopattern"))
 		mdrv_DPTx_PatternSet(false, SINK_1920_1080);
+	else if (sysfs_streq(buf, "pattern640"))
+		mdrv_DPTx_PatternSet(true, SINK_640_480);
+	else if (sysfs_streq(buf, "regs"))
+		mtk_dp_intf_rp4_dump(false);
+	else if (sysfs_streq(buf, "larb"))
+		mtk_dp_intf_rp4_dump(true);
 	else
 		return -EINVAL;
 	dev_info(dev, "rp4pro: rp4_dp <- %.*s\n", (int)strcspn(buf, "\n"), buf);
