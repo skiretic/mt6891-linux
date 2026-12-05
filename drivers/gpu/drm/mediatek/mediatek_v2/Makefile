@@ -60,6 +60,11 @@ mediatek-drm-y := mtk_smi_stub.o mtk_drm_drv.o \
 		  mtk_disp_inlinerotate.o \
 		  mtk_mmlsys_bypass_mode.o
 
+# rp4pro: USB-C DisplayPort TX (image 34dp): DPTX, its HAL and DP_INTF0.
+# No HDCP objects (DPTX_HDCP_ENABLE stays undefined), no mtk_dp_debug.o,
+# and no CFLAGS_REMOVE: these stay -mgeneral-regs-only (P32).
+mediatek-drm-y += mtk_dp.o mtk_dp_hal.o mtk_dp_intf.o
+
 ifeq ($(CONFIG_DRM_MEDIATEK_DEBUG_FS),y)
 mediatek-drm-y += mtk_drm_debugfs.o
 endif

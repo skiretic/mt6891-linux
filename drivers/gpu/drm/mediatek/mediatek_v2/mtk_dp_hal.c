@@ -17,6 +17,16 @@
 #define MTK_SIP_DP_CONTROL \
 	(0x82000523 | 0x40000000)
 
+/*
+ * rp4pro: writes the MT6895 driver adds and the MT6885 4.19 driver (stock on
+ * the MT6893 handheld) does not have; skipped on mt6885 (mtk_dp.c).
+ */
+#define RP4_MT6895_ONLY(stmt)			\
+	do {					\
+		if (!mtk_dp_rp4_is_mt6885())	\
+			stmt;			\
+	} while (0)
+
 u32 mtk_dp_read(struct mtk_dp *mtk_dp, u32 offset)
 {
 	u32 read_val = 0;
@@ -158,8 +168,8 @@ void mhal_DPTx_DataLanePNSwap(struct mtk_dp *mtk_dp, bool bENABLE)
 
 void mhal_DPTx_Set_Efuse_Value(struct mtk_dp *mtk_dp)
 {
-	u32 efuse = 0;
-	//get_devinfo_with_index(114);
+	/* rp4pro: get_devinfo_with_index(114) = LK devinfo word 114 */
+	u32 efuse = mtk_dp_rp4_efuse();
 
 	DPTXMSG("DPTX Efuse(0x11C101B8) = 0x%x\n", efuse);
 
@@ -2069,12 +2079,12 @@ void mhal_DPTx_PHYSetting(struct mtk_dp *mtk_dp)
 	msWrite4Byte(mtk_dp, 0x124C, value);
 	DPTXDBG("0x4C:%#010x, 0x4C:%#010x", value, msRead4Byte(mtk_dp, 0x114C));
 
-//PORTING FROM CTP
-	msWrite4ByteMask(mtk_dp, 0x003C, 0x004 << 24, BITMASK(28:24));
-	msWrite4ByteMask(mtk_dp, 0x0008, 0x7 << 3, BITMASK(6:3));
-	msWrite4ByteMask(mtk_dp, 0x003C, BIT23, BIT23);
-	msWrite4ByteMask(mtk_dp, 0x0054, BIT23, BIT23);
-	msWrite4ByteMask(mtk_dp, 0x0054, 0x004 << 24, BITMASK(28:24));
+//PORTING FROM CTP (MT6895 only)
+	RP4_MT6895_ONLY(msWrite4ByteMask(mtk_dp, 0x003C, 0x004 << 24, BITMASK(28:24)));
+	RP4_MT6895_ONLY(msWrite4ByteMask(mtk_dp, 0x0008, 0x7 << 3, BITMASK(6:3)));
+	RP4_MT6895_ONLY(msWrite4ByteMask(mtk_dp, 0x003C, BIT23, BIT23));
+	RP4_MT6895_ONLY(msWrite4ByteMask(mtk_dp, 0x0054, BIT23, BIT23));
+	RP4_MT6895_ONLY(msWrite4ByteMask(mtk_dp, 0x0054, 0x004 << 24, BITMASK(28:24)));
 //PORTING FROM CTP END
 
 	msWrite4ByteMask(mtk_dp, 0x3690, BIT8, BIT8);
@@ -2084,33 +2094,40 @@ void mhal_DPTx_SSCOnOffSetting(struct mtk_dp *mtk_dp, bool bENABLE)
 {
 	DPTXMSG("SSC_enable = %d\n", bENABLE);
 
-	msWrite4ByteMask(mtk_dp, 0x2000, BIT(0), BITMASK(1:0));
+	/*
+	 * rp4pro: the 4.19 MT6885 code has BITMASK(0:1) here, an empty mask:
+	 * the register is read and written back unchanged.  MT6895 fixed it
+	 * to 1:0 (TPLL/lane power cycled).  Keep stock's on mt6885.
+	 */
+	msWrite4ByteMask(mtk_dp, 0x2000, BIT(0),
+			 mtk_dp_rp4_is_mt6885() ? 0 : BITMASK(1:0));
 
-	msWrite4ByteMask(mtk_dp, 0x1014, 0x0, BIT(3));
+	RP4_MT6895_ONLY(msWrite4ByteMask(mtk_dp, 0x1014, 0x0, BIT(3)));
 
 	//delta1 = 0.05% and delta=0.05%
 	// HBR3 8.1G
-	msWrite4ByteMask(mtk_dp, 0x10D4, 79 << 16, BITMASK(31:16)); //delta1
-	msWrite4ByteMask(mtk_dp, 0x10DC, 49 << 16, BITMASK(31:16)); //delta
+	RP4_MT6895_ONLY(msWrite4ByteMask(mtk_dp, 0x10D4, 79 << 16, BITMASK(31:16))); //delta1
+	RP4_MT6895_ONLY(msWrite4ByteMask(mtk_dp, 0x10DC, 49 << 16, BITMASK(31:16))); //delta
 
 	// HBR2 5.4G
-	msWrite4ByteMask(mtk_dp, 0x10D4, 105, BITMASK(15:0)); //delta1
-	msWrite4ByteMask(mtk_dp, 0x10DC, 65, BITMASK(15:0)); //delta
+	RP4_MT6895_ONLY(msWrite4ByteMask(mtk_dp, 0x10D4, 105, BITMASK(15:0))); //delta1
+	RP4_MT6895_ONLY(msWrite4ByteMask(mtk_dp, 0x10DC, 65, BITMASK(15:0))); //delta
 
 	// HBR 2.7G
-	msWrite4ByteMask(mtk_dp, 0x10D0, 105 << 16, BITMASK(31:16)); //delta1
-	msWrite4ByteMask(mtk_dp, 0x10D8, 65 << 16, BITMASK(31:16)); //delta
+	RP4_MT6895_ONLY(msWrite4ByteMask(mtk_dp, 0x10D0, 105 << 16, BITMASK(31:16))); //delta1
+	RP4_MT6895_ONLY(msWrite4ByteMask(mtk_dp, 0x10D8, 65 << 16, BITMASK(31:16))); //delta
 
 	// RBR 1.62G
-	msWrite4ByteMask(mtk_dp, 0x10D0, 63, BITMASK(15:0)); //delta1
-	msWrite4ByteMask(mtk_dp, 0x10D8, 39, BITMASK(15:0)); //delta
+	RP4_MT6895_ONLY(msWrite4ByteMask(mtk_dp, 0x10D0, 63, BITMASK(15:0))); //delta1
+	RP4_MT6895_ONLY(msWrite4ByteMask(mtk_dp, 0x10D8, 39, BITMASK(15:0))); //delta
 
 	if (bENABLE)
 		msWrite4ByteMask(mtk_dp, 0x1014, BIT(3), BIT(3));
 	else
 		msWrite4ByteMask(mtk_dp, 0x1014, 0x0, BIT(3));
 
-	msWrite4ByteMask(mtk_dp, 0x2000, BIT(0)|BIT(1), BITMASK(1:0));
+	msWrite4ByteMask(mtk_dp, 0x2000, BIT(0)|BIT(1),
+			 mtk_dp_rp4_is_mt6885() ? 0 : BITMASK(1:0));
 
 	udelay(50);
 }
@@ -2237,28 +2254,28 @@ void mhal_DPTx_SetTxRate(struct mtk_dp *mtk_dp, int Value)
 
 	msWrite4Byte(mtk_dp, 0x2000, 0x00000001); // power off TPLL and Lane;
 	/// Set gear : 0x0 : RBR, 0x1 : HBR, 0x2 : HBR2, 0x3 : HBR3
-	msWrite4ByteMask(mtk_dp, 0x003C, 0x001 << 23, BITMASK(23:23));
+	RP4_MT6895_ONLY(msWrite4ByteMask(mtk_dp, 0x003C, 0x001 << 23, BITMASK(23:23)));
 	switch (Value) {
 	case 0x06:
-		msWrite4ByteMask(mtk_dp, 0x003C, 0x003 << 24, BITMASK(28:24));
+		RP4_MT6895_ONLY(msWrite4ByteMask(mtk_dp, 0x003C, 0x003 << 24, BITMASK(28:24)));
 		msWrite4Byte(mtk_dp,
 			0x103C,
 			0x00000000);
 		break;
 	case 0x0A:
-		msWrite4ByteMask(mtk_dp, 0x003C, 0x005 << 24, BITMASK(28:24));
+		RP4_MT6895_ONLY(msWrite4ByteMask(mtk_dp, 0x003C, 0x005 << 24, BITMASK(28:24)));
 		msWrite4Byte(mtk_dp,
 			0x103C,
 			0x00000001);
 		break;
 	case 0x14:
-		msWrite4ByteMask(mtk_dp, 0x003C, 0x005 << 24, BITMASK(28:24));
+		RP4_MT6895_ONLY(msWrite4ByteMask(mtk_dp, 0x003C, 0x005 << 24, BITMASK(28:24)));
 		msWrite4Byte(mtk_dp,
 			0x103C,
 			0x00000002);
 		break;
 	case 0x1E:
-		msWrite4ByteMask(mtk_dp, 0x003C, 0x002 << 24, BITMASK(28:24));
+		RP4_MT6895_ONLY(msWrite4ByteMask(mtk_dp, 0x003C, 0x002 << 24, BITMASK(28:24)));
 		msWrite4Byte(mtk_dp,
 			0x103C,
 			0x00000003);
@@ -2384,8 +2401,8 @@ void mhal_DPTx_VideoMute(struct mtk_dp *mtk_dp, bool bENABLE)
 
 		mtk_dp_atf_call(DP_VIDEO_UNMUTE, 0);
 	}
-	msWriteByteMask(mtk_dp, 0x402C, 0, BIT4);
-	msWriteByteMask(mtk_dp, 0x402C, 1, BIT4);
+	RP4_MT6895_ONLY(msWriteByteMask(mtk_dp, 0x402C, 0, BIT4));
+	RP4_MT6895_ONLY(msWriteByteMask(mtk_dp, 0x402C, 1, BIT4));
 }
 
 void mhal_DPTx_VideoMuteSW(struct mtk_dp *mtk_dp, bool bENABLE)

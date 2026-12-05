@@ -23,12 +23,16 @@
 #include <linux/kthread.h>
 #include <linux/errno.h>
 #include <linux/pm_runtime.h>
+#include <linux/interrupt.h>
+#include <linux/iopoll.h>
+#include <linux/moduleparam.h>
+#include <linux/unaligned.h>
 
 #include <drm/drm_atomic_helper.h>
 #include <drm/drm_crtc.h>
 #include <drm/drm_crtc_helper.h>
 #include <drm/drm_edid.h>
-#include <drm/drm_dp_helper.h>
+#include <drm/display/drm_dp_helper.h>
 #include <drm/mediatek_drm.h>
 #include <drm/drm_probe_helper.h>
 #include <drm/drm_modes.h>
@@ -48,9 +52,206 @@ static struct mtk_dp *g_mtk_dp;
 static bool fakecablein;
 static int fakeres = FAKE_DEFAULT_RES;
 static int fakebpc = DP_COLOR_DEPTH_8BIT;
-struct mutex dp_lock;
+DEFINE_MUTEX(dp_lock);	/* rp4pro: static, usable before/without probe */
 static bool g_hdcp_on = 1;
 static bool aux_swap;
+
+/*
+ * rp4pro (Retroid Pocket 4 Pro, MT6893): the MT6895 vendor driver ported to
+ * the handheld's MT6885-family DPTX (research/dp-altmode.md, stages S3/S4).
+ *
+ * - Power: the DPTX registers sit in the DP_TX MTCMOS island (SPM
+ *   DP_TX_PWR_CON +0x3ac, PWR_STATUS bit 27).  Our scpsys clock provider has
+ *   no DP_TX model (placeholder clock), so the island is switched on here
+ *   with the vendor 4.19 sequence (clk-mt6885-pg.c spm_mtcmos_ctrl_dp_tx),
+ *   with timeouts, before the first DPTX register access.  It is NEVER
+ *   switched off again: a power-off racing a new HPD connect would leave a
+ *   register access to a dead island (bus hang).  Until the island is on,
+ *   nothing touches the DPTX registers: the DPTX IRQ stays disabled and AUX
+ *   transfers (/dev/drm_dp_aux*, the DDC i2c adapter) return -ENODEV.
+ * - MT6885 HAL values (mtk_dp_rp4_is_mt6885()): the 4.19 PHY/SSC/TX-rate
+ *   writes, no AUX-swap write, no 0x402c toggle, and the PHY eFuse word
+ *   0x11C101B8 = LK devinfo index 114 (/chosen/atag,devinfo).
+ * - HPD is software, as on stock: mtk_dp_SWInterruptSet() from the Type-C
+ *   DisplayPort alt mode (oob_hotplug_event, image 34dp S4) or by hand through
+ *   the root-only sysfs file rp4_dp on the dp_tx device.
+ * - DRM: the connector reports connected once the link is trained
+ *   (dp_ready), and a hotplug event is sent whenever that changes.
+ */
+static bool rp4_dp_debug;
+module_param_named(dp_debug, rp4_dp_debug, bool, 0644);
+MODULE_PARM_DESC(dp_debug, "rp4pro: DPTX debug log (DPTXDBG lines)");
+
+bool mtk_dp_debug_get(void)
+{
+	return rp4_dp_debug;
+}
+
+#define RP4_SPM_POWERON_CONFIG_EN	0x000
+#define RP4_SPM_PROJECT_CODE		0xb16
+#define RP4_SPM_PWR_STATUS		0x16c
+#define RP4_SPM_PWR_STATUS_2ND		0x170
+#define RP4_SPM_DP_TX_PWR_CON		0x3ac
+#define RP4_DP_TX_PWR_STA		BIT(27)
+#define RP4_PWR_RST_B			BIT(0)
+#define RP4_PWR_ISO			BIT(1)
+#define RP4_PWR_ON			BIT(2)
+#define RP4_PWR_ON_2ND			BIT(3)
+#define RP4_PWR_CLK_DIS			BIT(4)
+#define RP4_DP_TX_SRAM_PDN		BIT(8)
+#define RP4_DP_TX_SRAM_PDN_ACK		BIT(12)
+#define RP4_DEVINFO_DPTX_EFUSE		114	/* 0x11C101B8 */
+
+static struct {
+	void __iomem *spm;
+	struct clk *faxi;
+	int irq;
+	bool mt6885;
+	bool island_on;
+	bool irq_on;
+	bool efuse_ok;
+	u32 efuse;
+	int status;		/* last connector status reported to DRM */
+	unsigned int hpd_req[3];	/* SW HPD requests: connect, disconnect, irq */
+} rp4;
+
+bool mtk_dp_rp4_is_mt6885(void)
+{
+	return rp4.mt6885;
+}
+
+u32 mtk_dp_rp4_efuse(void)
+{
+	return rp4.efuse_ok ? rp4.efuse : 0;
+}
+
+static void mtk_dp_rp4_read_efuse(struct device *dev)
+{
+	struct device_node *chosen;
+	const u8 *prop;
+	int len = 0;
+	u32 count;
+
+	chosen = of_find_node_by_path("/chosen");
+	if (!chosen)
+		goto none;
+	if (of_property_read_bool(chosen, "chopin,devinfo-static")) {
+		of_node_put(chosen);
+		goto none;
+	}
+	prop = of_get_property(chosen, "atag,devinfo", &len);
+	if (!prop || len < 4 * (1 + RP4_DEVINFO_DPTX_EFUSE + 1)) {
+		of_node_put(chosen);
+		goto none;
+	}
+	count = get_unaligned_le32(prop);
+	if (count < RP4_DEVINFO_DPTX_EFUSE + 1) {
+		of_node_put(chosen);
+		goto none;
+	}
+	rp4.efuse = get_unaligned_le32(prop + 4 * (1 + RP4_DEVINFO_DPTX_EFUSE));
+	rp4.efuse_ok = true;
+	of_node_put(chosen);
+	dev_info(dev, "rp4pro: DPTX eFuse 0x11C101B8 (LK devinfo %d of %u) = 0x%08x\n",
+		 RP4_DEVINFO_DPTX_EFUSE, count, rp4.efuse);
+	return;
+none:
+	dev_warn(dev, "rp4pro: no LK devinfo word %d: DPTX PHY eFuse not applied\n",
+		 RP4_DEVINFO_DPTX_EFUSE);
+}
+
+static u32 mtk_dp_rp4_pwr_sta(void)
+{
+	return (readl(rp4.spm + RP4_SPM_PWR_STATUS) &
+		readl(rp4.spm + RP4_SPM_PWR_STATUS_2ND)) & RP4_DP_TX_PWR_STA;
+}
+
+/* DP_TX MTCMOS on (vendor 4.19 order); true when the island is usable */
+static bool mtk_dp_rp4_island_on(struct device *dev)
+{
+	void __iomem *con;
+	u32 before, sta, v;
+	int ret;
+
+	if (rp4.island_on)
+		return true;
+	if (!rp4.spm) {
+		dev_err(dev, "rp4pro: no SPM mapping: DP_TX island NOT powered, DPTX left alone\n");
+		return false;
+	}
+	con = rp4.spm + RP4_SPM_DP_TX_PWR_CON;
+	before = readl(con);
+	sta = mtk_dp_rp4_pwr_sta();
+
+	writel((RP4_SPM_PROJECT_CODE << 16) | 0x1,
+	       rp4.spm + RP4_SPM_POWERON_CONFIG_EN);
+	writel(readl(con) | RP4_PWR_ON, con);
+	writel(readl(con) | RP4_PWR_ON_2ND, con);
+	ret = readl_poll_timeout(rp4.spm + RP4_SPM_PWR_STATUS, v,
+				 (v & RP4_DP_TX_PWR_STA) &&
+				 (readl(rp4.spm + RP4_SPM_PWR_STATUS_2ND) &
+				  RP4_DP_TX_PWR_STA), 10, 20000);
+	if (ret) {
+		dev_err(dev, "rp4pro: DP_TX island power-on timed out (PWR_CON %#x -> %#x, PWR_STATUS %#x/%#x): DPTX left alone\n",
+			before, readl(con), readl(rp4.spm + RP4_SPM_PWR_STATUS),
+			readl(rp4.spm + RP4_SPM_PWR_STATUS_2ND));
+		return false;
+	}
+	writel(readl(con) & ~RP4_PWR_CLK_DIS, con);
+	writel(readl(con) & ~RP4_PWR_ISO, con);
+	writel(readl(con) | RP4_PWR_RST_B, con);
+	writel(readl(con) & ~RP4_DP_TX_SRAM_PDN, con);
+	ret = readl_poll_timeout(con, v, !(v & RP4_DP_TX_SRAM_PDN_ACK), 10, 20000);
+	if (ret) {
+		dev_err(dev, "rp4pro: DP_TX SRAM power-on ack timed out (PWR_CON %#x -> %#x): DPTX left alone\n",
+			before, readl(con));
+		return false;
+	}
+	rp4.island_on = true;
+	dev_info(dev, "rp4pro: DP_TX island on: PWR_CON %#x -> %#x, status bit 27 %s -> %s (stays on until reboot)\n",
+		 before, readl(con), sta ? "1" : "0",
+		 mtk_dp_rp4_pwr_sta() ? "1" : "0");
+	/* the 4.19 driver's "dp_tx_faxi" (scpsys 27: a placeholder here) */
+	if (rp4.faxi) {
+		ret = clk_prepare_enable(rp4.faxi);
+		if (ret)
+			dev_warn(dev, "rp4pro: dp_tx_faxi enable: %d\n", ret);
+	}
+	if (rp4.irq > 0 && !rp4.irq_on) {
+		rp4.irq_on = true;
+		enable_irq(rp4.irq);
+	}
+	return true;
+}
+
+/* connected = link trained (or the vendor fake plug / a display-off suspend) */
+static enum drm_connector_status mtk_dp_rp4_status(struct mtk_dp *mtk_dp)
+{
+	if (fakecablein)
+		return connector_status_connected;
+	if (mtk_dp->info.bPatternGen)
+		return connector_status_disconnected;
+	if (mtk_dp->dp_ready)
+		return connector_status_connected;
+	if (mtk_dp->disp_status == DPTX_DISP_SUSPEND)
+		return connector_status_connected;
+	return connector_status_disconnected;
+}
+
+/* tell DRM clients (fbdev, the compositor) when the status changes */
+static void mtk_dp_rp4_report(struct mtk_dp *mtk_dp)
+{
+	int st = mtk_dp_rp4_status(mtk_dp);
+
+	if (xchg(&rp4.status, st) == st || !mtk_dp->drm_dev)
+		return;
+	DPTXMSG("rp4pro: connector %s (dp_ready %d, PowerOn %d, disp_status %d, link 0x%x x%d): DRM hotplug event\n",
+		st == connector_status_connected ? "connected" : "disconnected",
+		mtk_dp->dp_ready, mtk_dp->bPowerOn, mtk_dp->disp_status,
+		mtk_dp->training_info.ubLinkRate,
+		mtk_dp->training_info.ubLinkLaneCount);
+	drm_kms_helper_hotplug_event(mtk_dp->drm_dev);
+}
 
 static const struct drm_display_mode dptx_est_modes[] = {
 	/* 2160x3840@60Hz */
@@ -136,7 +337,7 @@ static DEVICE_ATTR(name, 0444, name_show, NULL);
 static int create_switch_class(void)
 {
 	if (!switch_class) {
-		switch_class = class_create(THIS_MODULE, "switch");
+		switch_class = class_create("switch");	/* rp4pro: 7.x API */
 		if (IS_ERR(switch_class))
 			return PTR_ERR(switch_class);
 		atomic_set(&device_count, 0);
@@ -1478,7 +1679,7 @@ int mdrv_DPTx_HPD_HandleInThread(struct mtk_dp *mtk_dp)
 			mhal_DPTx_AnalogPowerOnOff(mtk_dp, false);
 
 			DPTXMSG("Power OFF %d", mtk_dp->bPowerOn);
-			pm_runtime_put_sync(mtk_dp->dev);
+			/* rp4pro: no pm_runtime here; the DP_TX island stays on */
 			if (mtk_dp->info.bPatternGen)
 				mhal_DPTx_VideoClock(false,
 					mtk_dp->info.resolution);
@@ -1711,7 +1912,7 @@ int mdrv_DPTx_TrainingFlow(struct mtk_dp *mtk_dp, u8 ubLaneRate, u8 ubLaneCount)
 			drm_dp_dpcd_write(&mtk_dp->aux, DPCD_00103,
 				ubDPCP_Buffer1, ubTargetLaneCount);
 
-			drm_dp_link_train_clock_recovery_delay(mtk_dp->rx_cap);
+			drm_dp_link_train_clock_recovery_delay(&mtk_dp->aux, mtk_dp->rx_cap);
 			drm_dp_dpcd_read(&mtk_dp->aux, DPCD_00202,
 				ubTempValue, 0x6);
 
@@ -1786,7 +1987,7 @@ int mdrv_DPTx_TrainingFlow(struct mtk_dp *mtk_dp, u8 ubLaneRate, u8 ubLaneCount)
 
 			drm_dp_dpcd_write(&mtk_dp->aux, DPCD_00103,
 				ubDPCP_Buffer1, ubTargetLaneCount);
-			drm_dp_link_train_channel_eq_delay(mtk_dp->rx_cap);
+			drm_dp_link_train_channel_eq_delay(&mtk_dp->aux, mtk_dp->rx_cap);
 
 			drm_dp_dpcd_read(&mtk_dp->aux, DPCD_00202,
 				ubTempValue, 0x6);
@@ -2479,7 +2680,9 @@ void mdrv_DPTx_InitPort(struct mtk_dp *mtk_dp)
 
 	mhal_DPTx_InitialSetting(mtk_dp);
 	mhal_DPTx_AuxSetting(mtk_dp);
-	mhal_DPTx_SetAuxSwap(mtk_dp, aux_swap);
+	/* rp4pro: the 4.19 MT6885 driver has no AUX swap write */
+	if (!mtk_dp_rp4_is_mt6885())
+		mhal_DPTx_SetAuxSwap(mtk_dp, aux_swap);
 	mhal_DPTx_DigitalSetting(mtk_dp);
 	mhal_DPTx_AnalogPowerOnOff(mtk_dp, true);
 	mhal_DPTx_PHYSetting(mtk_dp);
@@ -2770,6 +2973,8 @@ static void mdrv_DPTx_main_handle(struct work_struct *data)
 		if (mdrv_DPTx_Handle(mtk_dp) != DPTX_NOERR)
 			break;
 	} while (!mdrv_DPTx_done(mtk_dp));
+
+	mtk_dp_rp4_report(mtk_dp);
 }
 
 u8 PPS_4k60[128] = {
@@ -3031,6 +3236,8 @@ atomic_t dp_comm_event = ATOMIC_INIT(0);
 void mtk_dp_video_trigger(int res)
 {
 	DPTXFUNC("0x%x\n", res);
+	if (!g_mtk_dp)
+		return;
 
 	atomic_set(&dp_comm_event, res);
 	wake_up_interruptible(&g_mtk_dp->control_wq);
@@ -3214,7 +3421,7 @@ struct edid *mtk_dp_handle_edid(struct mtk_dp *mtk_dp)
 		if (IS_ERR(mtk_dp->edid))
 			return NULL;
 
-		DPTXMSG("%s, duplicate edid from mtk_dp->edid!\n");
+		DPTXMSG("%s, duplicate edid from mtk_dp->edid!\n", __func__); /* rp4pro: arg was missing */
 		return drm_edid_duplicate(mtk_dp->edid);
 	}
 
@@ -3291,11 +3498,7 @@ static enum drm_connector_status mtk_dp_conn_detect(struct drm_connector *conn,
 	struct mtk_dp *mtk_dp = mtk_dp_ctx_from_conn(conn);
 
 	DPTXFUNC("fakecablein %d\n", fakecablein);
-	if (fakecablein)
-		return connector_status_connected;
-
-	return ((mtk_dp->dp_ready) ? connector_status_connected :
-		connector_status_disconnected);
+	return mtk_dp_rp4_status(mtk_dp);
 }
 
 static void mtk_dp_conn_destroy(struct drm_connector *conn)
@@ -3326,7 +3529,7 @@ static int mtk_dp_conn_get_modes(struct drm_connector *conn)
 
 		/* driver figures it out in this case */
 		conn->display_info.bpc = 8;
-		conn->display_info.color_formats = DRM_COLOR_FORMAT_RGB444;
+		conn->display_info.color_formats = BIT(DRM_OUTPUT_COLOR_FORMAT_RGB444);
 		conn->display_info.cea_rev = 0;
 		conn->display_info.max_tmds_clock = 0;
 		conn->display_info.dvi_dual = false;
@@ -3404,7 +3607,7 @@ void mtk_dp_enable_4k60(int enable)
 }
 
 static enum drm_mode_status mtk_dp_conn_mode_valid(struct drm_connector *conn,
-		struct drm_display_mode *mode)
+		const struct drm_display_mode *mode)
 {
 	int plat_limit_array = ARRAY_SIZE(dp_plat_limit);
 	int i;
@@ -3433,9 +3636,7 @@ static enum drm_mode_status mtk_dp_conn_mode_valid(struct drm_connector *conn,
 		if (mode->hdisplay == 640 && mode->vdisplay == 480)
 			break;
 
-		if (mode->clock == 0)
-			mode->clock
-			= mode->htotal * mode->vtotal * drm_mode_vrefresh(mode);
+		/* rp4pro: mode is const now; clock 0 returned MODE_CLOCK_LOW above */
 
 		if ((abs(dp_plat_limit[i].vrefresh - drm_mode_vrefresh(mode)) <= 1)
 			&& (mode->vdisplay == dp_plat_limit[i].vdisplay)
@@ -3471,8 +3672,8 @@ static const struct drm_connector_helper_funcs mtk_dp_connector_helper_funcs = {
 
 static void mtk_dp_encoder_destroy(struct drm_encoder *encoder)
 {
+	/* rp4pro: the encoder is embedded in struct mtk_dp (devm): no kfree */
 	drm_encoder_cleanup(encoder);
-	kfree(encoder);
 }
 
 static const struct drm_encoder_funcs mtk_dp_enc_funcs = {
@@ -3490,6 +3691,9 @@ static ssize_t mtk_dp_aux_transfer(struct drm_dp_aux *mtk_aux,
 	struct mtk_dp *mtk_dp;
 
 	mtk_dp = container_of(mtk_aux, struct mtk_dp, aux);
+	/* rp4pro: no DPTX register access before the DP_TX island is on */
+	if (!rp4.island_on)
+		return -ENODEV;
 	mot = (msg->request & DP_AUX_I2C_MOT) ? true : false;
 	ubCmd = msg->request;
 	usADDR = msg->address;
@@ -3720,7 +3924,9 @@ void mtk_dp_HPDInterruptSet(int bstatus)
 		|| (bstatus == HPD_INT_EVNET && g_mtk_dp->bPowerOn)) {
 
 		if (bstatus == HPD_CONNECT) {
-			pm_runtime_get_sync(g_mtk_dp->dev);
+			/* rp4pro: DP_TX island (+ faxi clock, IRQ) first */
+			if (!mtk_dp_rp4_island_on(g_mtk_dp->dev))
+				return;
 			mdrv_DPTx_InitPort(g_mtk_dp);
 			mhal_DPTx_USBC_HPD(g_mtk_dp, true);
 			g_mtk_dp->bPowerOn = true;
@@ -3743,8 +3949,23 @@ void mtk_dp_SWInterruptSet(int bstatus)
 {
 	if (disp_helper_get_stage() != DISP_HELPER_STAGE_NORMAL)
 		return;
+	if (!g_mtk_dp) {
+		DPTXERR("%s: dp not initial\n", __func__);
+		return;
+	}
 
 	mutex_lock(&dp_lock);
+	DPTXMSG("rp4pro: SW HPD %s (PowerOn %d, disp_status %d)\n",
+		bstatus == HPD_CONNECT ? "connect" :
+		bstatus == HPD_DISCONNECT ? "disconnect" :
+		bstatus == HPD_INT_EVNET ? "irq" : "?",
+		g_mtk_dp->bPowerOn, g_mtk_dp->disp_status);
+	if (bstatus == HPD_CONNECT)
+		rp4.hpd_req[0]++;
+	else if (bstatus == HPD_DISCONNECT)
+		rp4.hpd_req[1]++;
+	else if (bstatus == HPD_INT_EVNET)
+		rp4.hpd_req[2]++;
 
 	if ((bstatus == HPD_DISCONNECT && g_mtk_dp->bPowerOn)
 		|| (bstatus == HPD_CONNECT && !g_mtk_dp->bPowerOn))
@@ -3756,6 +3977,7 @@ void mtk_dp_SWInterruptSet(int bstatus)
 		mtk_dp_hotplug_uevent(0);
 		g_mtk_dp->disp_status = DPTX_DISP_NONE;
 		mutex_unlock(&dp_lock);
+		mtk_dp_rp4_report(g_mtk_dp);
 		return;
 	}
 
@@ -3765,9 +3987,71 @@ void mtk_dp_SWInterruptSet(int bstatus)
 }
 EXPORT_SYMBOL_GPL(mtk_dp_SWInterruptSet);
 
+/*
+ * rp4pro: root-only test file /sys/devices/platform/14800000.dp_tx/rp4_dp.
+ * Read: island, power, link and HPD state.  Write (image 34dp test plan):
+ *   "connect" / "disconnect" / "irq"  SW HPD, as the Type-C path would;
+ *   "pattern" / "nopattern"  DPTX colour-bar pattern generator at 1080p60
+ *                            instead of the display pipeline (takes effect at
+ *                            the next connect; the DRM connector then stays
+ *                            "disconnected" so no compositor uses it).
+ */
+static ssize_t rp4_dp_show(struct device *dev, struct device_attribute *attr,
+			   char *buf)
+{
+	struct mtk_dp *mtk_dp = dev_get_drvdata(dev);
+	u32 con = 0, sta = 0;
+
+	if (rp4.spm) {
+		con = readl(rp4.spm + RP4_SPM_DP_TX_PWR_CON);
+		sta = mtk_dp_rp4_pwr_sta();
+	}
+	return sysfs_emit(buf,
+		"island %s (DP_TX_PWR_CON %#x, PWR_STATUS bit27 %d) irq %s mt6885 %d efuse %s0x%08x\n"
+		"PowerOn %d dp_ready %d disp_status %d state %d training_state %d plugged %d\n"
+		"link_rate 0x%x lanes %d sink_count %d pattern %d resolution %d video_enable %d\n"
+		"connector %s, sw hpd requests: connect %u disconnect %u irq %u\n",
+		rp4.island_on ? "on" : "off", con, sta ? 1 : 0,
+		rp4.irq_on ? "on" : "off", rp4.mt6885,
+		rp4.efuse_ok ? "" : "(none) ", rp4.efuse,
+		mtk_dp->bPowerOn, mtk_dp->dp_ready, mtk_dp->disp_status,
+		mtk_dp->state, mtk_dp->training_state,
+		mtk_dp->training_info.bCablePlugIn,
+		mtk_dp->training_info.ubLinkRate,
+		mtk_dp->training_info.ubLinkLaneCount,
+		mtk_dp->training_info.ubSinkCountNum,
+		mtk_dp->info.bPatternGen, mtk_dp->info.resolution,
+		mtk_dp->video_enable,
+		rp4.status == connector_status_connected ? "connected" :
+							   "disconnected",
+		rp4.hpd_req[0], rp4.hpd_req[1], rp4.hpd_req[2]);
+}
+
+static ssize_t rp4_dp_store(struct device *dev, struct device_attribute *attr,
+			    const char *buf, size_t count)
+{
+	if (sysfs_streq(buf, "connect"))
+		mtk_dp_SWInterruptSet(HPD_CONNECT);
+	else if (sysfs_streq(buf, "disconnect"))
+		mtk_dp_SWInterruptSet(HPD_DISCONNECT);
+	else if (sysfs_streq(buf, "irq"))
+		mtk_dp_SWInterruptSet(HPD_INT_EVNET);
+	else if (sysfs_streq(buf, "pattern"))
+		mdrv_DPTx_PatternSet(true, SINK_1920_1080);
+	else if (sysfs_streq(buf, "nopattern"))
+		mdrv_DPTx_PatternSet(false, SINK_1920_1080);
+	else
+		return -EINVAL;
+	dev_info(dev, "rp4pro: rp4_dp <- %.*s\n", (int)strcspn(buf, "\n"), buf);
+	return count;
+}
+static DEVICE_ATTR_RW(rp4_dp);
+
 void mtk_dp_poweroff(void)
 {
 	DPTXFUNC();
+	if (!g_mtk_dp)
+		return;
 	mutex_lock(&dp_lock);
 	if (g_mtk_dp->disp_status == DPTX_DISP_NONE) {
 		DPTXMSG("DPTX has been powered off\n");
@@ -3783,6 +4067,8 @@ void mtk_dp_poweroff(void)
 void mtk_dp_poweron(void)
 {
 	DPTXFUNC();
+	if (!g_mtk_dp)
+		return;
 	mutex_lock(&dp_lock);
 	g_mtk_dp->disp_status = DPTX_DISP_RESUME;
 	if (g_mtk_dp->bPowerOn) {
@@ -3814,37 +4100,55 @@ static int mtk_dp_bind(struct device *dev, struct device *master, void *data)
 	struct mtk_dp *mtk_dp = dev_get_drvdata(dev);
 	struct drm_device *drm = data;
 	int ret;
+
+	/*
+	 * rp4pro: a failure here must not fail the DRM bind (that would take
+	 * the built-in panel down with it): log it and bind without a DP
+	 * connector.
+	 */
+	if (!mtk_dp) {
+		dev_err(dev, "rp4pro: DPTX probe failed earlier: no DP connector, main display unaffected\n");
+		return 0;
+	}
 	mtk_dp->drm_dev = drm;
 	DPTXDBG("%s, %d, mtk_dp 0x%p\n", __func__, __LINE__, mtk_dp);
 	ret = drm_connector_init(drm, &mtk_dp->conn, &mtk_dp_connector_funcs,
 		DRM_MODE_CONNECTOR_DisplayPort);
-
 	if (ret) {
-		dev_err(mtk_dp->dev, "Failed to initialize connector: %d\n",
+		dev_err(mtk_dp->dev, "rp4pro: DP connector init failed (%d): no DP connector, main display unaffected\n",
 			ret);
-		return ret;
+		mtk_dp->drm_dev = NULL;
+		return 0;
 	}
 	drm_connector_helper_add(&mtk_dp->conn, &mtk_dp_connector_helper_funcs);
-	if (drm_encoder_init(drm, &mtk_dp->enc,	&mtk_dp_enc_funcs,
-		DRM_MODE_ENCODER_DPMST, "DP MST"))
+	/* rp4pro: HPD comes as an event (SW HPD), never by polling */
+	mtk_dp->conn.polled = DRM_CONNECTOR_POLL_HPD;
+	ret = drm_encoder_init(drm, &mtk_dp->enc, &mtk_dp_enc_funcs,
+		DRM_MODE_ENCODER_DPMST, "DP MST");
+	if (ret)
 		goto err_encoder_init;
 	mtk_dp->enc.possible_crtcs = 2;
 	drm_connector_attach_encoder(&mtk_dp->conn, &mtk_dp->enc);
 	g_mtk_dp = mtk_dp;
 
-	//mtk_dp->conn.kdev = drm->dev;
-	mtk_dp->aux.dev = mtk_dp->conn.kdev;
-	if (drm_dp_aux_register(&mtk_dp->aux))
+	/* rp4pro: conn.kdev does not exist before drm_dev_register() */
+	mtk_dp->aux.dev = mtk_dp->dev;
+	mtk_dp->aux.drm_dev = drm;
+	ret = drm_dp_aux_register(&mtk_dp->aux);
+	if (ret) {
+		drm_encoder_cleanup(&mtk_dp->enc);
 		goto err_encoder_init;
+	}
 
 	DPTXFUNC("Successful\n");
 	return 0;
 
 err_encoder_init:
 	drm_connector_cleanup(&mtk_dp->conn);
-
-	DPTXERR("%s failed!  %d\n", __func__, __LINE__);
-	return ret;
+	mtk_dp->drm_dev = NULL;
+	dev_err(mtk_dp->dev, "rp4pro: DP encoder/AUX init failed (%d): no DP connector, main display unaffected\n",
+		ret);
+	return 0;
 }
 
 static void mtk_dp_unbind(struct device *dev, struct device *master,
@@ -3857,7 +4161,7 @@ static const struct component_ops mtk_dp_component_ops = {
 	.bind = mtk_dp_bind, .unbind = mtk_dp_unbind,
 };
 
-static int mtk_drm_dp_probe(struct platform_device *pdev)
+static int mtk_drm_dp_probe_real(struct platform_device *pdev)
 {
 	struct mtk_dp *mtk_dp;
 	struct device *dev = &pdev->dev;
@@ -3879,33 +4183,65 @@ static int mtk_drm_dp_probe(struct platform_device *pdev)
 	irq_num = platform_get_irq(pdev, 0);
 	if (irq_num < 0) {
 		dev_err(&pdev->dev, "failed to request dp irq resource\n");
-		return -EPROBE_DEFER;
+		return irq_num;
 	}
 	ret = mtk_dp_dt_parse_pdata(mtk_dp, pdev);
 	if (ret)
 		return ret;
+	if (!mtk_dp->regs) {
+		dev_err(dev, "rp4pro: DPTX registers not mapped\n");
+		return -ENOMEM;
+	}
 	comp_id = mtk_ddp_comp_get_id(dev->of_node, MTK_DISP_DPTX);
 	if (comp_id < 0) {
 		dev_err(dev, "Failed to identify by alias: %d\n", comp_id);
-		ret = comp_id;
-		goto error;
+		return comp_id;
 	}
 	ret = mtk_ddp_comp_init(dev, dev->of_node, &mtk_dp->ddp_comp, comp_id,
 			NULL);
 	if (ret) {
 		dev_err(dev, "Failed to initialize component: %d\n", ret);
-		goto error;
+		return ret;
 	}
+
+	/* rp4pro: MT6885 HAL values, eFuse, SPM (DP_TX island), faxi clock */
+	rp4.mt6885 = of_device_is_compatible(dev->of_node,
+					     "mediatek,mt6885-dp_tx");
+	mtk_dp_rp4_read_efuse(dev);
+	{
+		struct device_node *np = of_find_compatible_node(NULL, NULL,
+					"mediatek,mt6893-scpsys-clk");
+
+		/* scpsys reg order: infracfg, spm, topckgen (not requested) */
+		if (np) {
+			rp4.spm = of_iomap(np, 1);
+			of_node_put(np);
+		}
+		if (!rp4.spm)
+			dev_err(dev, "rp4pro: SPM not mapped: the DP_TX island will not be powered\n");
+	}
+	rp4.faxi = devm_clk_get_optional(dev, "dp_tx_faxi");
+	if (IS_ERR(rp4.faxi)) {
+		ret = PTR_ERR(rp4.faxi);
+		rp4.faxi = NULL;
+		if (ret == -EPROBE_DEFER)
+			return ret;
+		dev_warn(dev, "rp4pro: no dp_tx_faxi clock (%d)\n", ret);
+	}
+	rp4.status = connector_status_disconnected;
 	mtk_dp_aux_init(mtk_dp);
 	DPTXMSG("comp_id %d, type %d, irq %d\n", comp_id,
 		MTK_DISP_DPTX, irq_num);
 	irq_set_status_flags(irq_num, IRQ_TYPE_LEVEL_HIGH);
+	/* rp4pro: enabled only once the DP_TX island is on (the handler reads DPTX) */
 	ret = devm_request_irq(&pdev->dev, irq_num, mtk_dp_hpd_event,
-			IRQ_TYPE_LEVEL_HIGH, dev_name(&pdev->dev), mtk_dp);
+			IRQF_TRIGGER_HIGH | IRQF_NO_AUTOEN, dev_name(&pdev->dev),
+			mtk_dp);
 	if (ret) {
 		dev_err(&pdev->dev, "failed to request mediatek dptx irq\n");
-		return -EPROBE_DEFER;
+		return ret;
 	}
+	rp4.irq = irq_num;
 	dptx_notify_data.name = "hdmi";  // now hwc not support DP
 	dptx_notify_data.index = 0;
 	dptx_notify_data.state = DPTX_STATE_NO_DEVICE;
@@ -3923,26 +4259,50 @@ static int mtk_drm_dp_probe(struct platform_device *pdev)
 		pr_debug("failed to register dptx extcon: %d\n", ret);
 		return ret;
 	}
+	ret = mtk_dp_create_workqueue(mtk_dp);
+	if (ret)
+		return ret;
 	g_mtk_dp = mtk_dp;
-	mutex_init(&dp_lock);
 	platform_set_drvdata(pdev, mtk_dp);
 	mtk_dp->control_task = kthread_run(mtk_dp_control_kthread,
 		(void *)mtk_dp, "mtk_dp_video_trigger");
-	mtk_dp_create_workqueue(mtk_dp);
+	ret = device_create_file(dev, &dev_attr_rp4_dp);
+	if (ret)
+		dev_warn(dev, "rp4pro: rp4_dp sysfs file: %d\n", ret);
+	dev_info(dev, "rp4pro: DPTX ready: irq %d (off until the DP_TX island is on), mt6885 HAL %d, SW HPD only\n",
+		 irq_num, rp4.mt6885);
 	return component_add(&pdev->dev, &mtk_dp_component_ops);
+}
 
-error:
-	return -EPROBE_DEFER;
+/*
+ * rp4pro: the DRM master waits for every enabled display component.  A DPTX
+ * that cannot probe must not keep the built-in panel from binding: after a
+ * hard failure, register the component anyway (bind sees no drvdata and adds
+ * no connector).  Only -EPROBE_DEFER is passed on.
+ */
+static int mtk_drm_dp_probe(struct platform_device *pdev)
+{
+	int ret = mtk_drm_dp_probe_real(pdev);
+
+	if (!ret || ret == -EPROBE_DEFER)
+		return ret;
+	dev_err(&pdev->dev, "rp4pro: DPTX probe failed (%d): adding an empty component, no DP output\n",
+		ret);
+	if (g_mtk_dp && g_mtk_dp->dev == &pdev->dev)
+		g_mtk_dp = NULL;
+	platform_set_drvdata(pdev, NULL);
+	return component_add(&pdev->dev, &mtk_dp_component_ops);
 }
 
 static void mtk_drm_dp_remove(struct platform_device *pdev)
 {
 	struct mtk_dp *mtk_dp = platform_get_drvdata(pdev);
 
+	if (!mtk_dp)
+		return;
 	if (mtk_dp->dptx_wq)
 		destroy_workqueue(mtk_dp->dptx_wq);
 
-	mutex_destroy(&dp_lock);
 	drm_connector_cleanup(&mtk_dp->conn);
 
 	return;
@@ -3953,6 +4313,8 @@ static int mtk_dp_suspend(struct device *dev)
 {
 	struct mtk_dp *mtk_dp = dev_get_drvdata(dev);
 
+	if (!mtk_dp)	/* rp4pro: empty component after a failed probe */
+		return 0;
 	mutex_lock(&dp_lock);
 	if (mtk_dp->bPowerOn) {
 		mtk_dp->disp_status = DPTX_DISP_SUSPEND;
