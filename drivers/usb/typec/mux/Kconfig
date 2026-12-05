@@ -25,6 +25,17 @@ config TYPEC_MUX_PI3USB30532
 	  Say Y or M if your system has a Pericom PI3USB30532 Type-C cross
 	  switch / mux chip found on some devices with a Type-C port.
 
+config TYPEC_MUX_RP4PRO_DPXBAR
+	tristate "Retroid Pocket 4 Pro USB-C DisplayPort crossbar (rp4pro local)"
+	depends on I2C && OF && GPIOLIB
+	help
+	  Say Y here on the Retroid Pocket 4 Pro.  Its USB-C SuperSpeed
+	  lanes go through a crossbar at i2c6 0x50 (register compatible with
+	  a Pericom PI3DPX1205A as far as known) that answers only while
+	  GPIO112 is high.  This driver is the connector's orientation and
+	  mode switch: it raises GPIO112 while a partner is attached and
+	  writes the stock DisplayPort lane setting on DP alt-mode Configure.
+
 config TYPEC_MUX_INTEL_PMC
 	tristate "Intel PMC mux control"
 	depends on ACPI
