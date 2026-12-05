@@ -49,6 +49,16 @@
 	/* MT6359 codec cell (mt6359-sound); stock: dmic 2-wire, mic DCC */
 	mt6359codec: audio-codec {
 		compatible = "mediatek,mt6359-codec";
+		/*
+		 * Analog mics in DCC mode, as stock (vendor default "DCC",
+		 * runtime mic_type 3): built-in mic on AIN0 (MICBIAS0), headset
+		 * mic on AIN1 (MICBIAS1).  No digital mic, so no dmic-mode.
+		 * Without these the driver uses IDLE (0): no DCC precharge and
+		 * no DCC clock for the preamplifiers.
+		 */
+		mediatek,mic-type-0 = <3>;	/* MIC_TYPE_MUX_DCC */
+		mediatek,mic-type-1 = <3>;
+		mediatek,mic-type-2 = <3>;
 	};
 };
 
