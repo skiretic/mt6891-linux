@@ -45,6 +45,16 @@ config MTK_INFRACFG
 	  INFRACFG controller contains various infrastructure registers not
 	  directly associated to any device.
 
+config MTK_MCUPM_LP
+	bool "MediaTek MT6893 MCUPM low-power handshake (rp4pro)"
+	depends on ARCH_MEDIATEK && OF && CPU_IDLE
+	help
+	  Do the MCUPM boot handshake of the vendor kernel on MT6893 (mailbox 3:
+	  ARMPLL and CPU buck off in MCUSYS-off, power control enable,
+	  AP_READY), then, once MCUPM reports ready and the system has been up
+	  for 60 s, enable the CPU-off, cluster-off and MCUSYS-off idle states
+	  that the device tree registers disabled.  Retroid Pocket 4 Pro.
+
 config MTK_PMIC_WRAP
 	tristate "MediaTek PMIC Wrapper Support"
 	depends on RESET_CONTROLLER
