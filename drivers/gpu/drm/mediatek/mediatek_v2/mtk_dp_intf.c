@@ -1017,6 +1017,127 @@ static int mtk_dp_intf_rp4_ungate(struct device *dev)
 	return 0;
 }
 
+/*
+ * rp4pro (34dp2): read-only register dump of the external display path, for
+ * the rp4_dp test file ("regs" / "larb").  Nothing is written.  A block is read
+ * only while its clock gate is open: MMSYS_CONFIG (0x14116000, always on with
+ * the display) CG_CON0/1/2 at +0x100/+0x110/+0x1a0, a set bit = gated
+ * (clk-mt6893-mm.c).  DP_INTF's own gates are taken for the dump itself
+ * (enabling a gate changes nothing else); the panel's OVL0 / OVL0_2L / RDMA0 and
+ * the SMI larbs are only read when already open.  SoC addresses, no tuning.
+ */
+#define RP4_MMSYS		0x14116000
+#define RP4_APMIXED		0x1000c000
+#define RP4_CG(n, bit)		(((n) << 8) | (bit))
+struct rp4_dump_blk {
+	const char *name;
+	phys_addr_t pa;
+	int cg;			/* RP4_CG(reg index, bit) or -1: always on */
+	const u16 (*rng)[2];	/* [start, end) pairs, end 0 = last */
+};
+static const u16 rp4_ovl_rng[][2] = { {0x000, 0x0c0}, {0x240, 0x250}, {0xf40, 0xfc0}, {0, 0} };	/* L0-L3 */
+static const u16 rp4_rdma_rng[][2] = { {0x000, 0x0b0}, {0x100, 0x130}, {0xf00, 0xf20}, {0, 0} };
+static const u16 rp4_mmsys_rng[][2] = { {0x100, 0x120}, {0x1a0, 0x1b0}, {0xf20, 0xf90}, {0, 0} };
+static const u16 rp4_apmix_rng[][2] = { {0x380, 0x390}, {0, 0} };
+static const u16 rp4_larb_rng[][2] = { {0x380, 0x3c0}, {0, 0} };
+static const struct rp4_dump_blk rp4_dump_blks[] = {
+	{ "tvdpll(apmixed)", RP4_APMIXED, -1, rp4_apmix_rng },
+	{ "mmsys_config", RP4_MMSYS, -1, rp4_mmsys_rng },
+	{ "ovl2_2l", 0x14002000, RP4_CG(0, 18), rp4_ovl_rng },
+	{ "rdma4", 0x14005000, RP4_CG(1, 10), rp4_rdma_rng },
+	{ "ovl0", 0x14000000, RP4_CG(0, 2), rp4_ovl_rng },
+	{ "ovl0_2l", 0x14001000, RP4_CG(0, 16), rp4_ovl_rng },
+	{ "rdma0", 0x14003000, RP4_CG(1, 8), rp4_rdma_rng },
+};
+
+static bool rp4_dump_gated(void __iomem *mm, int cg)
+{
+	static const u16 sta[] = { 0x100, 0x110, 0x1a0 };
+
+	if (cg < 0)
+		return false;
+	return readl(mm + sta[cg >> 8]) & BIT(cg & 0xff);
+}
+
+static void rp4_dump_range(const char *name, void __iomem *base,
+			   const u16 (*rng)[2])
+{
+	u32 off;
+
+	for (; rng[0][1]; rng++)
+		for (off = rng[0][0]; off < rng[0][1]; off += 16)
+			pr_info("rp4pro: dump %s +%03x: %08x %08x %08x %08x\n",
+				name, off, readl(base + off), readl(base + off + 4),
+				readl(base + off + 8), readl(base + off + 12));
+}
+
+void mtk_dp_intf_rp4_dump(bool larb);	/* called from mtk_dp.c (rp4_dp) */
+void mtk_dp_intf_rp4_dump(bool larb)
+{
+	static const struct rp4_dump_blk larbs[] = {
+		{ "smi_larb0", 0x14118000, -1, rp4_larb_rng },
+		{ "smi_larb1", 0x14119000, -1, rp4_larb_rng },
+	};
+	void __iomem *mm = ioremap(RP4_MMSYS, 0x1000);
+	void __iomem *b;
+	int i;
+
+	if (!mm) {
+		pr_err("rp4pro: dump: no MMSYS_CONFIG mapping\n");
+		return;
+	}
+	if (larb) {
+		/* the larbs' clocks: SMI common / GALS / infra; the panel fetches through both larbs */
+		if (rp4_dump_gated(mm, RP4_CG(1, 19)) || rp4_dump_gated(mm, RP4_CG(1, 23)) ||
+		    rp4_dump_gated(mm, RP4_CG(1, 27)) || rp4_dump_gated(mm, RP4_CG(0, 2))) {
+			pr_info("rp4pro: dump: SMI or OVL0 gated (CG_CON0 %08x CG_CON1 %08x): larbs not read\n",
+				readl(mm + 0x100), readl(mm + 0x110));
+			goto out;
+		}
+		pr_info("rp4pro: dump: larb port MMU_EN (bit 0) at +0x380 + 4*port; ovl0 = larb0 ports 2/5, rdma0 = larb0 12, rdma4 = larb0 14, ovl0_2l = larb1 3/6, ovl2_2l = larb1 4/7 (iommus in mt6893.dtsi)\n");
+		for (i = 0; i < ARRAY_SIZE(larbs); i++) {
+			b = ioremap(larbs[i].pa, 0x1000);
+			if (!b)
+				continue;
+			rp4_dump_range(larbs[i].name, b, larbs[i].rng);
+			iounmap(b);
+		}
+		goto out;
+	}
+	pr_info("rp4pro: dump: CG_CON0 %08x CG_CON1 %08x CG_CON2 %08x (set bit = gated)\n",
+		readl(mm + 0x100), readl(mm + 0x110), readl(mm + 0x1a0));
+	for (i = 0; i < ARRAY_SIZE(rp4_dump_blks); i++) {
+		const struct rp4_dump_blk *d = &rp4_dump_blks[i];
+
+		if (rp4_dump_gated(mm, d->cg)) {
+			pr_info("rp4pro: dump %s gated: not read\n", d->name);
+			continue;
+		}
+		b = ioremap(d->pa, 0x1000);
+		if (!b)
+			continue;
+		rp4_dump_range(d->name, b, d->rng);
+		iounmap(b);
+	}
+	if (!g_dp_intf) {
+		pr_info("rp4pro: dump: no DP_INTF\n");
+		goto out;
+	}
+	if (clk_prepare_enable(g_dp_intf->hf_fmm_ck) == 0) {
+		if (clk_prepare_enable(g_dp_intf->hf_fdp_ck) == 0) {
+			static const u16 rng[][2] = { {0x000, 0x080}, {0, 0} };
+
+			rp4_dump_range("dp_intf", g_dp_intf->regs, rng);
+			pr_info("rp4pro: dump dp_intf irq counts: vsync %d vde %d underflow %d target-line %d, res %d\n",
+				irq_intsa, irq_vdesa, irq_underflowsa, irq_tl, g_dp_intf->res);
+			clk_disable_unprepare(g_dp_intf->hf_fdp_ck);
+		}
+		clk_disable_unprepare(g_dp_intf->hf_fmm_ck);
+	}
+out:
+	iounmap(mm);
+}
+
 static int mtk_dp_intf_probe(struct platform_device *pdev)
 {
 	int ret = mtk_dp_intf_rp4_ungate(&pdev->dev);
