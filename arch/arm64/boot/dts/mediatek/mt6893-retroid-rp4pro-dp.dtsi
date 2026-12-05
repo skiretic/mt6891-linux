@@ -1,0 +1,69 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/*
+ * Retroid Pocket 4 Pro: USB-C DisplayPort TX, display side (image 34dp,
+ * stage S3 of research/dp-altmode.md).  Included at the end of
+ * mt6893-retroid-rp4pro-drm.dts, after the board's disabled list.
+ *
+ * External path (mt6885_mtk_ddp_ext in mediatek_v2): OVL2_2L -> RDMA4 ->
+ * DP_INTF0, CRTC1, feeding the DPTX at 14800000 (connector "DP-1").  The
+ * built-in panel's path (CRTC0, DSI0) is not touched by anything here.
+ *
+ * - OVL2_2L / RDMA4: the mt6873 driver data, as the main path's OVL0 /
+ *   OVL0_2L / RDMA0 (proven with mediatek_v2 on this die); clocks named with
+ *   this tree's MM gate numbers (the dtsi numbers are another tree's:
+ *   0x13 = DISP_MUTEX, 0x29 = RDMA1 here).
+ * - DP_INTF0: the dtsi clock numbers are another tree's too (here 44 =
+ *   DSC_WRAP, 53 = DSI1_INTF, topckgen 37 is not dp_sel); "phys" is dropped:
+ *   the driver does not use it and dp_tx is no PHY provider (stock logs
+ *   "could not get #phy-cells").
+ *   "ovl2_2l" / "rdma4": the driver switches those gates on before the OVL
+ *   and RDMA probes write the engines' interrupt registers (LK leaves the
+ *   RDMA4 gate off).
+ * - DPTX: SW HPD only (no DP_TX_HPD pinmux, as stock).  Its DP_TX MTCMOS
+ *   island is powered by the driver (the scpsys 27 "dp_tx_faxi" clock is a
+ *   placeholder in clk-mt6893-pg.c).
+ * - Aliases: mediatek_v2 maps nodes to components by alias (ovl5 = OVL2_2L,
+ *   rdma4 = RDMA4); DP_INTF0 and DPTX are the only entries of their types.
+ */
+
+/ {
+	aliases {
+		ovl5 = &disp_ovl2_2l;
+		rdma4 = &disp_rdma4;
+	};
+};
+
+&disp_ovl2_2l {
+	compatible = "mediatek,disp_ovl2_2l", "mediatek,mt6873-disp-ovl";
+	clocks = <&dispsys_config CLK_MM_DISP_OVL2_2L>;
+	status = "okay";
+};
+
+&disp_rdma4 {
+	compatible = "mediatek,disp_rdma4", "mediatek,mt6873-disp-rdma";
+	clocks = <&dispsys_config CLK_MM_DISP_RDMA4>;
+	status = "okay";
+};
+
+&dp_intf {
+	clocks = <&dispsys_config CLK_MM_DP_INTF_MM_CLK>,
+		 <&dispsys_config CLK_MM_DP_INTF_INTF_CLK>,
+		 <&topckgen CLK_TOP_DP_SEL>,
+		 <&topckgen CLK_TOP_TVDPLL_D2>,
+		 <&topckgen CLK_TOP_TVDPLL_D4>,
+		 <&topckgen CLK_TOP_TVDPLL_D8>,
+		 <&topckgen CLK_TOP_TVDPLL_D16>,
+		 <&apmixed CLK_APMIXED_TVDPLL>,
+		 <&dispsys_config CLK_MM_DISP_OVL2_2L>,
+		 <&dispsys_config CLK_MM_DISP_RDMA4>;
+	clock-names = "hf_fmm_ck", "hf_fdp_ck", "MUX_DP", "TVDPLL_D2",
+		      "TVDPLL_D4", "TVDPLL_D8", "TVDPLL_D16", "DPI_CK",
+		      "ovl2_2l", "rdma4";
+	/delete-property/ phys;
+	/delete-property/ phy-names;
+	status = "okay";
+};
+
+&dp_tx {
+	status = "okay";
+};

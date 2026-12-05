@@ -203,3 +203,6 @@
 		};
 	};
 };
+
+/* USB-C DisplayPort TX, display side (image 34dp, stage S3) */
+#include "mt6893-retroid-rp4pro-dp.dtsi"
