@@ -27,6 +27,20 @@
  * PDOs as chopin's working TCPM node (5 V only, USB comm, no data-swap or
  * dual-role flags advertised); try-power-role sink so a dual-role partner
  * (a Mac's USB-C port) leaves this port in the device role.
+ *
+ * DisplayPort alt mode, USB-C side only (image 32dp = stages S1 + S2 of
+ * research/dp-altmode.md; no DP TX, no HPD yet):
+ * - altmodes/displayport: the port offers DP as DFP_D (VDO 0x1c46 =
+ *   DFP_D, DP 1.3 signalling, receptacle, pins C|D|E), stock's own
+ *   type_c_port0 displayport node.  typec_displayport.ko (in the modules
+ *   tarball) enters the mode and configures it (the PM1562 offers pin C
+ *   only; typec_displayport picks C when offered).
+ * - port@1 (SuperSpeed) -> the lane crossbar at i2c6 0x50 (below), the
+ *   orientation switch and mode switch of this connector.  No
+ *   "displayport" phandle: nothing drives a DP TX in this image.
+ * - Sink PDOs stay 5 V only on purpose (charging safety): stock took 9 V
+ *   1.34 A from the PM1562 (research/dp-altmode.md S0.5); a 9 V sink PDO
+ *   is separate, later work.
  */
 
 #include <dt-bindings/usb/pd.h>
@@ -61,6 +75,88 @@
 			source-pdos = <PDO_FIXED(5000, 1000, PDO_FIXED_USB_COMM)>;
 			sink-pdos = <PDO_FIXED(5000, 3000, PDO_FIXED_USB_COMM)>;
 			op-sink-microwatt = <15000000>;
+
+			altmodes {
+				displayport {
+					svid = /bits/ 16 <0xff01>;
+					vdo = <0x00001c46>;
+				};
+			};
+
+			ports {
+				#address-cells = <1>;
+				#size-cells = <0>;
+
+				port@1 {
+					reg = <1>;
+					typec_con_ss: endpoint {
+						remote-endpoint = <&dpxbar_ss>;
+					};
+				};
+			};
+		};
+	};
+};
+
+/*
+ * i2c6 @11f01000 with the USB-C SuperSpeed lane crossbar at 0x50 (stock
+ * usb_dp@50 / dp_switch@50; research/dp-altmode.md S0.3, FINDINGS D16).
+ * Stock runs this bus at 400 kHz.  It also carries the UFS 1.2 V buck
+ * (ext_buck_vufs12@56), the DRAM buck (ext_buck_vmddr@51), the panel bias
+ * (0x3e) and a speaker-amp node (0x34): none of them is described here, so
+ * no driver binds to them and the kernel never addresses them; the adapter
+ * has no I2C class, so no detect() scan runs on it.
+ *
+ * Clocks as stock (live.dts i2c6: <imp_iic_wrap_n 1>, <infracfg_ao APDMA>)
+ * plus the infra_ao I2C6 gate that mt6893.dtsi named as main ("arb"), the
+ * i2c3 recipe of image 29i.  Pins: GPIO200 = SCL6, GPIO201 = SDA6
+ * (function 1); the preloader sets both to mode 1 with pull-up, stock has no
+ * pinctrl state for i2c6; claimed here with stock's runtime pad values
+ * (PU, RSEL 3, EH 7 = 1000 uA; research/touch.md s11), so DRV_ADV is not
+ * cleared.
+ *
+ * The crossbar (INFERRED a Pericom PI3DPX1205A or register compatible)
+ * answers only while GPIO112 is high.  rp4pro-dpxbar owns GPIO112 (high
+ * while a partner is attached, low otherwise, as stock) and GPIO113 (high
+ * from probe on, static, as stock's usbdp_pinctrl "dp_pwr_high"), writes the
+ * stock bytes on DP Configure and the power-on defaults in USB / safe
+ * states.  GPIO110/111 (the unused fusb304 OE/SEL) are not described and
+ * stay as the boot loaders left them (stock: output low, never moved).
+ */
+&pio {
+	i2c6_pins: i2c6-pins {
+		pins-bus {
+			/* GPIO200 = SCL6, GPIO201 = SDA6 (function 1) */
+			pinmux = <0xc801>, <0xc901>;
+			bias-pull-up = <MTK_PULL_SET_RSEL_011>;
+			drive-strength-microamp = <1000>;
+		};
+	};
+};
+
+&i2c6 {
+	status = "okay";
+	clock-frequency = <400000>;
+	clocks = <&imp_iic_wrap_n CLK_IMP_IIC_WRAP_N_AP_I2C6>,
+		 <&infracfg_ao CLK_INFRA_AO_APDMA>,
+		 <&infracfg_ao CLK_INFRA_AO_I2C6>;
+	clock-names = "main", "dma", "arb";
+	pinctrl-names = "default";
+	pinctrl-0 = <&i2c6_pins>;
+
+	/* USB-C SuperSpeed lane crossbar (DP alt mode) */
+	typec-mux@50 {
+		compatible = "retroid,rp4pro-dpxbar";
+		reg = <0x50>;
+		enable-gpios = <&pio 112 GPIO_ACTIVE_HIGH>;
+		power-gpios = <&pio 113 GPIO_ACTIVE_HIGH>;
+		orientation-switch;
+		mode-switch;
+
+		port {
+			dpxbar_ss: endpoint {
+				remote-endpoint = <&typec_con_ss>;
+			};
 		};
 	};
 };
