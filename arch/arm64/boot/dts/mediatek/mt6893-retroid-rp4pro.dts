@@ -645,7 +645,8 @@
 #include "mt6893-retroid-rp4pro-thermal.dtsi"
 
 /*
- * fan: GPIO18 power + PWM_1 on GPIO148, active trips 50/60/70 C.
+ * fan: GPIO18 power + PWM_1 on GPIO148, QUIET 30 % from boot, full only
+ * above the 90 C emergency trip; userspace sets pwm1 below it.
  * Fallback without the PWM block: include mt6893-retroid-rp4pro-fan-gpio.dtsi
  * here instead (GPIO18 on/off, GPIO148 held high).
  */

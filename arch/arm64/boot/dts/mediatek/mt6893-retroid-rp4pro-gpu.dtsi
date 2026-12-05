@@ -115,25 +115,14 @@
 /*
  * GPU LVTS zones (empty in mt6893.dtsi): passive at 85 C (devfreq cooling,
  * step_wise walks the GPU down one OPP per 250 ms poll), hot 95 C, critical
- * 110 C (orderly poweroff, as the CPU zones), and the fan on the same
- * 50/60/70 C active trips as the big-core zones, so GPU-only load spins it.
+ * 110 C (orderly poweroff, as the CPU zones), and the fan's emergency
+ * active trip at 90 C (20 C hysteresis -> full speed) as on the big-core
+ * zones; below it userspace owns the fan (mt6893-retroid-rp4pro-fan-pwm.dtsi).
  */
 &{/thermal-zones/gpu0-thermal/trips} {
-	gpu0_fan_low: trip-fan-low {
-		temperature = <50000>;
-		hysteresis = <5000>;
-		type = "active";
-	};
-
-	gpu0_fan_mid: trip-fan-mid {
-		temperature = <60000>;
-		hysteresis = <5000>;
-		type = "active";
-	};
-
-	gpu0_fan_full: trip-fan-full {
-		temperature = <70000>;
-		hysteresis = <5000>;
+	gpu0_fan_emergency: trip-fan-emergency {
+		temperature = <90000>;
+		hysteresis = <20000>;
 		type = "active";
 	};
 
@@ -162,38 +151,16 @@
 		cooling-device = <&mali THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
 	};
 
-	map-fan-low {
-		trip = <&gpu0_fan_low>;
-		cooling-device = <&fan 1 1>;
-	};
-
-	map-fan-mid {
-		trip = <&gpu0_fan_mid>;
-		cooling-device = <&fan 2 2>;
-	};
-
-	map-fan-full {
-		trip = <&gpu0_fan_full>;
+	map-fan-emergency {
+		trip = <&gpu0_fan_emergency>;
 		cooling-device = <&fan 3 3>;
 	};
 };
 
 &{/thermal-zones/gpu1-thermal/trips} {
-	gpu1_fan_low: trip-fan-low {
-		temperature = <50000>;
-		hysteresis = <5000>;
-		type = "active";
-	};
-
-	gpu1_fan_mid: trip-fan-mid {
-		temperature = <60000>;
-		hysteresis = <5000>;
-		type = "active";
-	};
-
-	gpu1_fan_full: trip-fan-full {
-		temperature = <70000>;
-		hysteresis = <5000>;
+	gpu1_fan_emergency: trip-fan-emergency {
+		temperature = <90000>;
+		hysteresis = <20000>;
 		type = "active";
 	};
 
@@ -222,18 +189,8 @@
 		cooling-device = <&mali THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
 	};
 
-	map-fan-low {
-		trip = <&gpu1_fan_low>;
-		cooling-device = <&fan 1 1>;
-	};
-
-	map-fan-mid {
-		trip = <&gpu1_fan_mid>;
-		cooling-device = <&fan 2 2>;
-	};
-
-	map-fan-full {
-		trip = <&gpu1_fan_full>;
+	map-fan-emergency {
+		trip = <&gpu1_fan_emergency>;
 		cooling-device = <&fan 3 3>;
 	};
 };
