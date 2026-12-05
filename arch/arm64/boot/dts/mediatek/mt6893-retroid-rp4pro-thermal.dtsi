@@ -11,7 +11,8 @@
  *    emergency hw_protection fallback), the stock 110 C limit.
  * The passive trips mt6893.dtsi already carries on cpu-big0..3 (82/90/96 C,
  * cpufreq cooling on cpu4) are kept; they act once a cpufreq driver exists.
- * Fan (active) trips live in the fan dtsi.
+ * Fan (active) trips live in the fan dtsi.  At the end: the board NTC
+ * (stock mtktsAP) as the trip-less zone "board-thermal".
  */
 
 &{/thermal-zones/cpu-big0-thermal/trips} {
@@ -123,5 +124,45 @@
 		temperature = <110000>;
 		hysteresis = <0>;
 		type = "critical";
+	};
+};
+
+/*
+ * Board temperature: stock "mtktsAP" (thermal_zone1 on fw 167), the BTS
+ * board NTC that RP3Settings' SMART fan mode follows every 5 s
+ * (research/fan-thermal.md a).  Stock (OBS live.dts tboard_thermistor1:
+ * io-channels <auxadc 0>; auxadc@11001000 clocks <infracfg_ao 0x1a>; dmesg
+ * "mtkts_bts_prepare_table table_num=7"; EXT stock kernel-4.19
+ * thermal/mt6893/inc/tmp_bts.h, the dir CONFIG_MACH_MT6893 selects:
+ * NCP15WF104F03RC 100 kOhm NTC to ground, 100 kOhm pull-up to 1.8 V on
+ * AUXADC channel 0).  thermal_manager rewrites the pull-up at boot from an
+ * obfuscated config (value UNK); the mt6885 header says 390 kOhm.
+ * Mainline: mt6577_auxadc (mainline binding: mt6893 falls back to mt8173,
+ * 0..1500 mV, no efuse calibration, as stock whose efuse lookup failed) and
+ * ntc_thermistor (the murata NCPxxWF104 table, equal to the vendor table 7
+ * at every 5 C point); zone "board-thermal", polled every 5 s, no trips.
+ */
+&auxadc {
+	compatible = "mediatek,mt6893-auxadc", "mediatek,mt8173-auxadc";
+	clocks = <&infracfg_ao CLK_INFRA_AO_AUXADC>;
+	clock-names = "main";
+};
+
+/ {
+	board_ntc: thermistor-board {
+		compatible = "murata,ncp03wf104";
+		io-channels = <&auxadc 0>;
+		pullup-uv = <1800000>;
+		pullup-ohm = <100000>;
+		pulldown-ohm = <0>;
+		#thermal-sensor-cells = <0>;
+	};
+};
+
+&{/thermal-zones} {
+	board-thermal {
+		polling-delay-passive = <0>;
+		polling-delay = <5000>;
+		thermal-sensors = <&board_ntc>;
 	};
 };
