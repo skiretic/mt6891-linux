@@ -35,6 +35,12 @@
  * decoded).  trace=N lets a 250 ms monitor log up to N request/read-back
  * lines to dmesg.
  *
+ * Image 35: with eem=2 the calibrated table follows the temperature at run
+ * time (cold band +8 steps over the raw INIT02 code, else +3), written the
+ * vendor way (table words, then the domain's EEM update flag); debugfs
+ * eem_band shows the bands and tables, eem_band_force is a TEST AID.
+ * research/svs-eem.md "Image 35".
+ *
  * Copyright (C) 2026 rp4pro bring-up
  */
 
@@ -48,7 +54,9 @@
 #include <linux/iopoll.h>
 #include <linux/jiffies.h>
 #include <linux/kernel.h>
+#include <linux/ktime.h>
 #include <linux/module.h>
+#include <linux/mutex.h>
 #include <linux/of.h>
 #include <linux/of_platform.h>
 #include <linux/platform_device.h>
@@ -56,6 +64,9 @@
 #include <linux/seq_file.h>
 #include <linux/slab.h>
 #include <linux/spmi.h>
+#include <linux/string.h>
+#include <linux/sysfs.h>
+#include <linux/uaccess.h>
 #include <linux/workqueue.h>
 
 #include "mediatek-cpufreq-mcupm-eem.h"
@@ -85,6 +96,18 @@ static int eem;
 module_param(eem, int, 0444);
 MODULE_PARM_DESC(eem, "SVS/EEM: 0 nominal, not run (default), 1 compute and log, 2 compute and apply at DVFS start if every check passes");
 
+/*
+ * Image 35: run-time temperature bands on top of eem=2 (stock's EEM changes
+ * the applied table with the temperature: +8 steps at <= 18 C, +3 at >= 85 C).
+ * 1 (default): after the DVFS start a 1 s poll of the domains' thermal zones
+ * moves each domain between the cold (+8) and warm (+3) tables through the
+ * vendor's update path (table words, then 1 to the domain's EEM update flag).
+ * 0: the boot table stays for the whole boot (image 31/33 behaviour).
+ */
+static int eem_bands = 1;
+module_param(eem_bands, int, 0444);
+MODULE_PARM_DESC(eem_bands, "with eem=2: 1 run-time temperature bands (default), 0 keep the boot table");
+
 /* ------------------------------------------------------------ CSRAM layout */
 #define CSRAM_SIZE		0x1400
 #define OFFS_TBL_S		0x0010	/* OPP table, 36 words per cluster */
@@ -93,7 +116,10 @@ MODULE_PARM_DESC(eem, "SVS/EEM: 0 nominal, not run (default), 1 compute and log,
 #define OFFS_TURBO_DIS		0x02b8
 #define OFFS_SCHED_DIS		0x02bc
 #define OFFS_STRESS_EN		0x02c0
-/* vendor "EEM Update Flag" per DVFS domain: read for debugfs only, never written */
+/*
+ * vendor "EEM Update Flag" per DVFS domain (cpuhvfs_update_volt()): written
+ * only by the image-35 band switch, after the domain's new table words
+ */
 #define OFFS_EEM_S		0x0300
 #define OFFS_PPM_LIMIT_S	0x0320	/* (max-perf idx << 16) | min-perf idx */
 /* firmware's view of the rails, 10 uV: vproc2, vproc1, vsram2, vsram1 */
@@ -256,12 +282,15 @@ static const u16 fy_26g26g[NR_DVFS * NR_FREQ][4] = {
 /*
  * The table handed to the firmware: fy_26g26g, or with eem=2 eem_tbl = a copy
  * of it whose vproc column holds the calibrated voltages (frequencies and
- * dividers unchanged), set once in probe before mcupm_start() and never
- * changed afterwards (mcupm_eem_apply()).
+ * dividers unchanged), set in probe before mcupm_start() (mcupm_eem_apply()).
+ * Image 35: afterwards only the band switch changes eem_tbl's vproc column,
+ * one domain at a time, under eem_band_lock, together with the CSRAM words;
+ * the MHz column never changes (mcupm_get() reads it without the lock).
  */
 static u16 eem_tbl[NR_DVFS * NR_FREQ][4];
 static const u16 (*opp_tbl)[4] = fy_26g26g;
 static char eem_apply_state[128] = "not requested (eem != 2)";
+static DEFINE_MUTEX(eem_band_lock);
 
 /*
  * the driver's own limits for a calibrated table (svs-eem.md s3.1.2); image
@@ -1157,11 +1186,13 @@ static int mcupm_eem_dbg_show(struct seq_file *s, void *unused)
 	struct mcupm_cpufreq *m = s->private;
 
 	mcupm_eem_show(s);
+	mutex_lock(&eem_band_lock);
 	seq_printf(s, "apply: %s\n", eem_apply_state);
 	seq_printf(s, "csram guards + OPP table == active table (%s): %s (mode %d, cpufreq %s)\n",
 		   opp_tbl == fy_26g26g ? "nominal FY_26G26G" : "CALIBRATED",
 		   csram_intact(m) ? "yes" : "NO", mode,
 		   mcf == m ? "registered" : "not registered");
+	mutex_unlock(&eem_band_lock);
 	return 0;
 }
 DEFINE_SHOW_ATTRIBUTE(mcupm_eem_dbg);
@@ -1177,12 +1208,13 @@ static int mcupm_eem_table_show(struct seq_file *s, void *unused)
 	void __iomem *c = m->csram;
 	int d, i, lower = 0, bad = 0;
 
+	mutex_lock(&eem_band_lock);
 	seq_printf(s, "eem=%d mode=%d apply: %s\n", eem, mode, eem_apply_state);
 	seq_printf(s, "active table %s; csram guards + OPP table == active table: %s (cpufreq %s)\n",
 		   opp_tbl == fy_26g26g ? "nominal FY_26G26G" : "CALIBRATED",
 		   csram_intact(m) ? "yes" : "NO",
 		   mcf == m ? "registered" : "not registered");
-	seq_printf(s, "eem update flags +0x300 (never written by this driver): %u %u %u %u\n",
+	seq_printf(s, "eem update flags +0x300 (written only by the image-35 band switch): %u %u %u %u\n",
 		   readl(c + OFFS_EEM_S), readl(c + OFFS_EEM_S + 4),
 		   readl(c + OFFS_EEM_S + 8), readl(c + OFFS_EEM_S + 12));
 	for (d = 0; d < NR_DVFS; d++) {
@@ -1204,6 +1236,7 @@ static int mcupm_eem_table_show(struct seq_file *s, void *unused)
 	}
 	seq_printf(s, "%d of %d OPPs differ from nominal; %d csram words differ from the active table\n",
 		   lower, NR_DVFS * NR_FREQ, bad);
+	mutex_unlock(&eem_band_lock);
 	return 0;
 }
 DEFINE_SHOW_ATTRIBUTE(mcupm_eem_table);
@@ -1232,6 +1265,498 @@ static void mcupm_debugfs(struct mcupm_cpufreq *m)
 }
 
 /* ------------------------------------------------------------ EEM apply (28a) */
+
+/* -------------------------------------------- run-time temperature bands (35) */
+
+/*
+ * Stock (vendor eem_v2/mt6893 get_volt_table_in_thread(), segment 0x10): per
+ * detector the table handed to MCUPM is raw INIT02 + 8 steps at <= 18 C, + 0
+ * between, + 3 at >= 85 C, re-evaluated at every EEM monitor interrupt and
+ * written with cpuhvfs_update_volt() (16 table words, then 1 to the domain's
+ * EEM update flag).  Image 35 keeps image 31's +3 above the cold band (never
+ * less than the boot rules; so crossing 85 C needs no rewrite and cannot lag)
+ * and polls the thermal zones instead of the monitor interrupt.  Hysteresis
+ * 3 C on both edges (stock has none: it re-evaluates per interrupt).
+ */
+enum { EEM_BAND_COLD, EEM_BAND_MID, EEM_BAND_HOT, EEM_NR_BANDS };
+static const char * const band_name[EEM_NR_BANDS] = { "cold", "mid", "hot" };
+static const u8 band_guard[EEM_NR_BANDS] = {
+	MCUPM_EEM_GUARD_COLD, MCUPM_EEM_GUARD_WARM, MCUPM_EEM_GUARD_WARM,
+};
+#define BAND_COLD_ENTER_MC	18000	/* coldest zone <= : cold (stock LOW_TEMP_VAL) */
+#define BAND_COLD_LEAVE_MC	21000	/* coldest zone >= : leaves cold */
+#define BAND_HOT_ENTER_MC	85000	/* hottest zone >= : hot (stock HIGH_TEMP85_VAL) */
+#define BAND_HOT_LEAVE_MC	82000	/* hottest zone <= : leaves hot */
+#define BAND_POLL_MS		1000
+#define BAND_FLAG_POLL_US	20000	/* how long a write waits to see the flag cleared */
+
+/* one band table per band, 64 vproc steps each, domain-major (set at probe) */
+static u16 band_tbl[EEM_NR_BANDS][NR_DVFS * NR_FREQ];
+
+struct eem_band_dom {
+	int autob;		/* band from the temperatures (with hysteresis) */
+	int band;		/* band whose table CSRAM and eem_tbl hold */
+	int tmin, tmax, tret;	/* last zone read (mC) and its result */
+	bool zone_warned;
+	unsigned long switches;	/* table rewrites + same-table band changes */
+	unsigned long writes;	/* rewrites with the flag */
+	s64 last_ms;
+	int last_from, last_to, last_dir;
+	int flag_us;		/* after the last write: -1 still set after BAND_FLAG_POLL_US */
+};
+
+static struct {
+	struct mcupm_cpufreq *m;
+	struct delayed_work work;
+	bool ready;		/* band tables accepted at probe (all-or-nothing) */
+	bool running;
+	char stopped[128];	/* "" or why the bands stopped */
+	int force;		/* TEST AID: -1 auto, else EEM_BAND_* */
+	unsigned long polls;
+	struct eem_band_dom d[NR_DVFS];
+} eb = { .force = -1 };
+
+/*
+ * Next auto band of a domain: an unreadable zone = cold (as the boot rule);
+ * coldest <= 18 C = cold, kept until it is >= 21 C; else hottest >= 85 C =
+ * hot, kept until it is <= 82 C; else mid.  Cold first: it has the larger
+ * guard.
+ */
+static int eem_band_next(int cur, bool ok, int tmin, int tmax)
+{
+	if (!ok || tmin <= BAND_COLD_ENTER_MC)
+		return EEM_BAND_COLD;
+	if (cur == EEM_BAND_COLD && tmin < BAND_COLD_LEAVE_MC)
+		return EEM_BAND_COLD;
+	if (tmax >= BAND_HOT_ENTER_MC)
+		return EEM_BAND_HOT;
+	if (cur == EEM_BAND_HOT && tmax > BAND_HOT_LEAVE_MC)
+		return EEM_BAND_HOT;
+	return EEM_BAND_MID;
+}
+
+/* TEST AID force: taken only when its guard is >= the auto band's (it can never lower a table) */
+static int eem_band_pick(int autob, int force)
+{
+	if (force < 0 || force >= EEM_NR_BANDS)
+		return autob;
+	return band_guard[force] >= band_guard[autob] ? force : autob;
+}
+
+/* +1 every OPP of @n >= @o (some >), -1 every OPP <= (some <), 0 equal, -2 mixed */
+static int eem_band_dir(const u16 *o, const u16 *n)
+{
+	bool up = false, down = false;
+	int i;
+
+	for (i = 0; i < NR_FREQ; i++) {
+		up |= n[i] > o[i];
+		down |= n[i] < o[i];
+	}
+	if (up && down)
+		return -2;
+	return up ? 1 : down ? -1 : 0;
+}
+
+#define EEM_WORD(v, mhz)	((((u32)(v) & 0xfff) << 16) | ((mhz) & 0xffff))
+
+/*
+ * Move domain @d's 16 CSRAM table words from @o to @n (vproc steps; MHz from
+ * fy_26g26g) the vendor way (cpuhvfs_update_volt(): the voltage fields, then 1
+ * to the domain's EEM update flag), with these additions:
+ *  - every word must hold @o and our MHz before anything is written, else
+ *    -ESTALE and nothing written;
+ *  - @n entirely >= @o (raise: the fastest OPP first) or entirely <= @o
+ *    (lower: the slowest OPP first), else -EINVAL and nothing written; so
+ *    every table the firmware can see meanwhile is non-rising and each OPP
+ *    sits between its old and its new voltage;
+ *  - the words are read back before the flag is set: a mismatch = -EIO, flag
+ *    not set (the caller then writes the nominal table).
+ * Returns the direction (+1 / -1), 0 when @n == @o (nothing written).
+ */
+static int eem_band_write(void __iomem *c, int d, const u16 *o, const u16 *n)
+{
+	void __iomem *t = c + OFFS_TBL_S + 4 * TBL_WORDS_PER_DVFS * d;
+	int dir = eem_band_dir(o, n), i, k;
+
+	if (dir == -2)
+		return -EINVAL;
+	if (!dir)
+		return 0;
+	for (i = 0; i < NR_FREQ; i++)
+		if (readl(t + 4 * i) != EEM_WORD(o[i], fy_26g26g[d * NR_FREQ + i][0]))
+			return -ESTALE;
+	for (k = 0; k < NR_FREQ; k++) {
+		i = dir > 0 ? k : NR_FREQ - 1 - k;
+		writel(EEM_WORD(n[i], fy_26g26g[d * NR_FREQ + i][0]), t + 4 * i);
+	}
+	mb();	/* table words visible before the read-back and the flag */
+	for (i = 0; i < NR_FREQ; i++)
+		if (readl(t + 4 * i) != EEM_WORD(n[i], fy_26g26g[d * NR_FREQ + i][0]))
+			return -EIO;
+	writel(1, c + OFFS_EEM_S + 4 * d);
+	mb();
+	return dir;
+}
+
+/*
+ * After a failed read-back: domain @d to the nominal FY_26G26G voltages (each
+ * >= every band table's, so this only raises; fastest OPP first), then the
+ * flag.  0 when the words read back.
+ */
+static int eem_band_write_nominal(void __iomem *c, int d)
+{
+	void __iomem *t = c + OFFS_TBL_S + 4 * TBL_WORDS_PER_DVFS * d;
+	int i;
+
+	for (i = 0; i < NR_FREQ; i++)
+		writel(EEM_WORD(fy_26g26g[d * NR_FREQ + i][1],
+				fy_26g26g[d * NR_FREQ + i][0]), t + 4 * i);
+	mb();
+	for (i = 0; i < NR_FREQ; i++)
+		if (readl(t + 4 * i) != EEM_WORD(fy_26g26g[d * NR_FREQ + i][1],
+						  fy_26g26g[d * NR_FREQ + i][0]))
+			return -EIO;
+	writel(1, c + OFFS_EEM_S + 4 * d);
+	mb();
+	return 0;
+}
+
+static int eem_tbl_check(const u16 *v);
+
+/*
+ * Probe, eem=2, after the boot table @v passed every check: the three band
+ * tables (cold +8, mid +3, hot +3) from the EEM object, each through the
+ * driver's own check, and each domain's boot table must be its boot band's
+ * table.  Any failure = the reason, and the caller refuses the calibrated
+ * table altogether (all or nothing).  NULL = bands ready.
+ */
+static const char *mcupm_eem_bands_prepare(struct mcupm_cpufreq *m, const u16 *v)
+{
+	const char *why;
+	int b, d, k;
+
+	eb.ready = false;
+	for (b = 0; b < EEM_NR_BANDS; b++) {
+		why = mcupm_eem_band_table(band_guard[b], band_tbl[b]);
+		if (why)
+			return why;
+		k = eem_tbl_check(band_tbl[b]);
+		if (k >= 0) {
+			dev_err(m->dev, "eem: band %s %s OPP%d %u uV breaks the driver's rules\n",
+				band_name[b], dvfs_name[k / NR_FREQ], k % NR_FREQ,
+				band_tbl[b][k] * 6250);
+			return "the driver's check of a band table failed";
+		}
+	}
+	for (d = 0; d < NR_DVFS; d++) {
+		u32 g = mcupm_eem_guard(d);
+		int bb = g == MCUPM_EEM_GUARD_COLD ? EEM_BAND_COLD : EEM_BAND_MID;
+
+		if (g != band_guard[bb] ||
+		    memcmp(band_tbl[bb] + d * NR_FREQ, v + d * NR_FREQ,
+			   NR_FREQ * sizeof(*v)))
+			return "a boot table is not its band's table";
+		for (k = 0; k < NR_FREQ; k++)
+			if (band_tbl[EEM_BAND_COLD][d * NR_FREQ + k] <
+			    band_tbl[EEM_BAND_MID][d * NR_FREQ + k] ||
+			    band_tbl[EEM_BAND_HOT][d * NR_FREQ + k] <
+			    band_tbl[EEM_BAND_MID][d * NR_FREQ + k])
+				return "a band table is under the mid table";
+		eb.d[d].band = eb.d[d].autob = bb;
+	}
+	eb.ready = true;
+	return NULL;
+}
+
+static void eem_band_stop(struct mcupm_cpufreq *m, const char *why)
+{
+	snprintf(eb.stopped, sizeof(eb.stopped), "%s", why);
+	dev_err(m->dev, "eem: run-time bands STOPPED: %s\n", why);
+}
+
+/* one domain to band @want; eem_band_lock held; false = bands stopped */
+static bool eem_band_switch(struct mcupm_cpufreq *m, int d, int want)
+{
+	struct eem_band_dom *bd = &eb.d[d];
+	const u16 *o = band_tbl[bd->band] + d * NR_FREQ;
+	const u16 *n = band_tbl[want] + d * NR_FREQ;
+	void __iomem *flag = m->csram + OFFS_EEM_S + 4 * d;
+	int from = bd->band, ret, i;
+	ktime_t t0;
+	u32 f;
+
+	if (eem_tbl_check(band_tbl[want]) >= 0) {
+		eem_band_stop(m, "a band table fails the driver's check at run time; nothing written");
+		return false;
+	}
+	ret = eem_band_write(m->csram, d, o, n);
+	if (ret == -EIO) {
+		ret = eem_band_write_nominal(m->csram, d);
+		if (!ret)
+			for (i = 0; i < NR_FREQ; i++)
+				eem_tbl[d * NR_FREQ + i][1] = fy_26g26g[d * NR_FREQ + i][1];
+		eem_band_stop(m, ret ? "CSRAM table words do not read back, nominal write-out failed too" :
+			      "CSRAM table words did not read back: that domain set to nominal");
+		return false;
+	}
+	if (ret == -ESTALE || ret == -EINVAL) {
+		eem_band_stop(m, ret == -ESTALE ? "CSRAM table is not the active table before a band write; nothing written" :
+			      "band tables neither all higher nor all lower; nothing written");
+		return false;
+	}
+	if (ret) {
+		t0 = ktime_get();
+		bd->flag_us = readl_poll_timeout(flag, f, !f, 100, BAND_FLAG_POLL_US) ?
+			      -1 : (int)ktime_us_delta(ktime_get(), t0);
+		for (i = 0; i < NR_FREQ; i++)
+			eem_tbl[d * NR_FREQ + i][1] = n[i];
+		bd->writes++;
+	}
+	bd->band = want;
+	bd->switches++;
+	bd->last_ms = ktime_to_ms(ktime_get());
+	bd->last_from = from;
+	bd->last_to = want;
+	bd->last_dir = ret;
+	if (ret)
+		dev_info(m->dev, "eem: band %s %s -> %s (zones %d..%d mC%s): table %s, OPP0 %u -> %u uV, OPP15 %u -> %u uV; flag %s\n",
+			 dvfs_name[d], band_name[from], band_name[want], bd->tmin,
+			 bd->tmax, bd->tret ? ", a zone unreadable" : "",
+			 ret > 0 ? "raised" : "lowered", o[0] * 6250, n[0] * 6250,
+			 o[NR_FREQ - 1] * 6250, n[NR_FREQ - 1] * 6250,
+			 bd->flag_us < 0 ? "still set after 20 ms" : "cleared by the firmware");
+	else
+		dev_info(m->dev, "eem: band %s %s -> %s (zones %d..%d mC): same table, nothing written\n",
+			 dvfs_name[d], band_name[from], band_name[want], bd->tmin, bd->tmax);
+	return true;
+}
+
+/* CSRAM table words of every domain == eem_tbl (eem_band_lock held) */
+static bool eem_band_csram_ok(struct mcupm_cpufreq *m)
+{
+	int k;
+
+	for (k = 0; k < NR_DVFS * NR_FREQ; k++)
+		if (readl(m->csram + OFFS_TBL_S + 4 * (TBL_WORDS_PER_DVFS * (k / NR_FREQ) + k % NR_FREQ)) !=
+		    EEM_WORD(eem_tbl[k][1], eem_tbl[k][0]))
+			return false;
+	return true;
+}
+
+static void mcupm_eem_band_work(struct work_struct *work)
+{
+	struct mcupm_cpufreq *m = eb.m;
+	int d;
+
+	mutex_lock(&eem_band_lock);
+	if (eb.stopped[0])
+		goto out;
+	eb.polls++;
+	if (!eem_band_csram_ok(m)) {
+		eem_band_stop(m, "CSRAM table no longer equals the active table (nothing written)");
+		goto out;
+	}
+	for (d = 0; d < NR_DVFS; d++) {
+		struct eem_band_dom *bd = &eb.d[d];
+		int want;
+
+		bd->tret = mcupm_eem_temps(d, &bd->tmin, &bd->tmax);
+		if (bd->tret && !bd->zone_warned) {
+			bd->zone_warned = true;
+			dev_warn(m->dev, "eem: band %s: a thermal zone is unreadable (%d): cold band\n",
+				 dvfs_name[d], bd->tret);
+		}
+		bd->autob = eem_band_next(bd->autob, !bd->tret, bd->tmin, bd->tmax);
+		want = eem_band_pick(bd->autob, eb.force);
+		if (want != bd->band && !eem_band_switch(m, d, want))
+			goto out;
+	}
+out:
+	if (eb.stopped[0])
+		eb.running = false;
+	else
+		queue_delayed_work(system_freezable_wq, &eb.work,
+				   msecs_to_jiffies(BAND_POLL_MS));
+	mutex_unlock(&eem_band_lock);
+}
+
+static void mcupm_eem_bands_start(struct mcupm_cpufreq *m)
+{
+	mutex_lock(&eem_band_lock);
+	if (!eem_bands)
+		snprintf(eb.stopped, sizeof(eb.stopped), "eem_bands=0: the boot table stays");
+	else if (!eb.ready || opp_tbl != eem_tbl)
+		snprintf(eb.stopped, sizeof(eb.stopped), "no calibrated table applied");
+	if (!eb.stopped[0]) {
+		eb.m = m;
+		eb.running = true;
+		queue_delayed_work(system_freezable_wq, &eb.work,
+				   msecs_to_jiffies(BAND_POLL_MS));
+		dev_info(m->dev, "eem: run-time bands running (cold <= 18 C +8 steps, else +3; poll %d ms; boot bands LL %s L %s B %s CCI %s)\n",
+			 BAND_POLL_MS, band_name[eb.d[0].band], band_name[eb.d[1].band],
+			 band_name[eb.d[2].band], band_name[eb.d[3].band]);
+	} else {
+		dev_info(m->dev, "eem: run-time bands not running: %s\n", eb.stopped);
+	}
+	mutex_unlock(&eem_band_lock);
+}
+
+static int mcupm_eem_band_show(struct seq_file *s, void *unused)
+{
+	struct mcupm_cpufreq *m = s->private;
+	void __iomem *c = m->csram;
+	int d, i;
+
+	mutex_lock(&eem_band_lock);
+	seq_printf(s, "run-time temperature bands (image 35): %s%s\n",
+		   eb.running ? "running" : eb.stopped[0] ? "STOPPED/OFF: " : "not started",
+		   eb.running ? "" : eb.stopped);
+	seq_printf(s, "rules: cold if coldest zone <= %d mC (left at >= %d) +%u steps; hot if hottest >= %d mC (left at <= %d) +%u; else mid +%u; unreadable zone = cold; poll %d ms, polls %lu\n",
+		   BAND_COLD_ENTER_MC, BAND_COLD_LEAVE_MC, band_guard[EEM_BAND_COLD],
+		   BAND_HOT_ENTER_MC, BAND_HOT_LEAVE_MC, band_guard[EEM_BAND_HOT],
+		   band_guard[EEM_BAND_MID], BAND_POLL_MS, eb.polls);
+	seq_printf(s, "force (TEST AID, eem_band_force): %s\n",
+		   eb.force < 0 ? "auto" : band_name[eb.force]);
+	for (d = 0; d < NR_DVFS; d++) {
+		struct eem_band_dom *bd = &eb.d[d];
+
+		seq_printf(s, "%s: band %s (auto %s) zones %d..%d mC%s; switches %lu writes %lu; last %s -> %s at %lld ms (%s, flag %s); flag now %u\n",
+			   dvfs_name[d], band_name[bd->band], band_name[bd->autob],
+			   bd->tmin, bd->tmax, bd->tret ? " (a zone unreadable)" : "",
+			   bd->switches, bd->writes,
+			   bd->switches ? band_name[bd->last_from] : "-",
+			   bd->switches ? band_name[bd->last_to] : "-", bd->last_ms,
+			   !bd->switches ? "none" : bd->last_dir > 0 ? "raised" :
+			   bd->last_dir < 0 ? "lowered" : "same table",
+			   !bd->writes ? "never written" : bd->flag_us < 0 ?
+			   "still set 20 ms after the last write" : "cleared",
+			   readl(c + OFFS_EEM_S + 4 * d));
+		if (bd->writes && bd->flag_us >= 0)
+			seq_printf(s, "%s: flag cleared %d us after the last write\n",
+				   dvfs_name[d], bd->flag_us);
+	}
+	for (d = 0; d < NR_DVFS; d++) {
+		void __iomem *t = c + OFFS_TBL_S + 4 * TBL_WORDS_PER_DVFS * d;
+
+		for (i = 0; i < NR_FREQ; i++) {
+			int k = d * NR_FREQ + i;
+			u32 w = readl(t + 4 * i);
+
+			seq_printf(s, "%-3s OPP%02d %4u MHz: nominal %7u cold %7u mid %7u hot %7u active %7u csram %7u uV%s\n",
+				   dvfs_name[d], i, fy_26g26g[k][0], fy_26g26g[k][1] * 6250,
+				   band_tbl[EEM_BAND_COLD][k] * 6250,
+				   band_tbl[EEM_BAND_MID][k] * 6250,
+				   band_tbl[EEM_BAND_HOT][k] * 6250, opp_tbl[k][1] * 6250,
+				   ((w >> 16) & 0xfff) * 6250,
+				   w != EEM_WORD(opp_tbl[k][1], opp_tbl[k][0]) ? " MISMATCH" : "");
+		}
+	}
+	mutex_unlock(&eem_band_lock);
+	return 0;
+}
+DEFINE_SHOW_ATTRIBUTE(mcupm_eem_band);
+
+/*
+ * TEST AID (not for normal use): debugfs eem_band_force = auto | cold | mid |
+ * hot for all four domains.  A forced band is taken only if its guard is at
+ * least the auto band's, so forcing can raise a table (cold) or relabel it
+ * (hot = mid's table) but never lower one below what the temperature asks.
+ */
+static int mcupm_eem_force_show(struct seq_file *s, void *unused)
+{
+	mutex_lock(&eem_band_lock);
+	seq_printf(s, "%s (TEST AID; write auto, cold, mid or hot)\n",
+		   eb.force < 0 ? "auto" : band_name[eb.force]);
+	mutex_unlock(&eem_band_lock);
+	return 0;
+}
+
+static int mcupm_eem_force_open(struct inode *inode, struct file *file)
+{
+	return single_open(file, mcupm_eem_force_show, inode->i_private);
+}
+
+static ssize_t mcupm_eem_force_write(struct file *file, const char __user *ubuf,
+				     size_t len, loff_t *ppos)
+{
+	struct mcupm_cpufreq *m = ((struct seq_file *)file->private_data)->private;
+	char buf[8];
+	int f, b;
+
+	if (len == 0 || len >= sizeof(buf))
+		return -EINVAL;
+	if (copy_from_user(buf, ubuf, len))
+		return -EFAULT;
+	buf[len] = 0;
+	strim(buf);
+	if (!strcmp(buf, "auto")) {
+		f = -1;
+	} else {
+		for (f = -1, b = 0; b < EEM_NR_BANDS; b++)
+			if (!strcmp(buf, band_name[b]))
+				f = b;
+		if (f < 0)
+			return -EINVAL;
+	}
+	mutex_lock(&eem_band_lock);
+	if (!eb.running) {
+		mutex_unlock(&eem_band_lock);
+		return -ENODEV;
+	}
+	eb.force = f;
+	mod_delayed_work(system_freezable_wq, &eb.work, 0);
+	mutex_unlock(&eem_band_lock);
+	dev_warn(m->dev, "eem: TEST AID: band force set to %s by debugfs (not for normal use)\n",
+		 f < 0 ? "auto" : band_name[f]);
+	return len;
+}
+
+static const struct file_operations mcupm_eem_force_fops = {
+	.owner = THIS_MODULE,
+	.open = mcupm_eem_force_open,
+	.read = seq_read,
+	.write = mcupm_eem_force_write,
+	.llseek = seq_lseek,
+	.release = single_release,
+};
+
+static void mcupm_eem_band_debugfs(struct mcupm_cpufreq *m)
+{
+	if (IS_ERR_OR_NULL(m->dbg))
+		return;
+	debugfs_create_file("eem_band", 0400, m->dbg, m, &mcupm_eem_band_fops);
+	debugfs_create_file("eem_band_force", 0600, m->dbg, m, &mcupm_eem_force_fops);
+}
+
+/* sysfs read-out: /sys/module/mediatek_cpufreq_mcupm/parameters/eem_band */
+static int eem_band_param_get(char *buf, const struct kernel_param *kp)
+{
+	int n;
+
+	mutex_lock(&eem_band_lock);
+	if (eb.running)
+		n = sysfs_emit(buf, "LL=%s L=%s B=%s CCI=%s force=%s running\n",
+			       band_name[eb.d[0].band], band_name[eb.d[1].band],
+			       band_name[eb.d[2].band], band_name[eb.d[3].band],
+			       eb.force < 0 ? "auto" : band_name[eb.force]);
+	else
+		n = sysfs_emit(buf, "off: %s\n", eb.stopped[0] ? eb.stopped : "not started");
+	mutex_unlock(&eem_band_lock);
+	return n;
+}
+
+static int eem_band_param_set(const char *val, const struct kernel_param *kp)
+{
+	return -EPERM;
+}
+
+static const struct kernel_param_ops eem_band_param_ops = {
+	.set = eem_band_param_set,
+	.get = eem_band_param_get,
+};
+module_param_cb(eem_band, &eem_band_param_ops, NULL, 0444);
+MODULE_PARM_DESC(eem_band, "read-only: the run-time band of each domain (image 35)");
 
 /*
  * 28a: index (dvfs * NR_FREQ + opp) of the first calibrated vproc that breaks
@@ -1263,7 +1788,8 @@ static int eem_tbl_check(const u16 *v)
  * firmware never runs the nominal table first: it takes this table at
  * IPI_DVFS_INIT_PTBL like the nominal one (the start path proven on
  * hardware).  The vendor's run-time path (table words, then 1 to OFFS_EEM_S)
- * is not used: its firmware semantics are untested (svs-eem.md s2, s5 #1).
+ * is used only later, by the image-35 band switch, and only if the three band
+ * tables pass here too (mcupm_eem_bands_prepare(): all or nothing).
  * Any failed check leaves opp_tbl = fy_26g26g, i.e. image 28e's behaviour.
  */
 static void mcupm_eem_apply(struct mcupm_cpufreq *m)
@@ -1290,6 +1816,9 @@ static void mcupm_eem_apply(struct mcupm_cpufreq *m)
 		why = "the driver's check of the calibrated table failed";
 		goto refuse;
 	}
+	why = mcupm_eem_bands_prepare(m, v);
+	if (why)
+		goto refuse;
 	memcpy(eem_tbl, fy_26g26g, sizeof(eem_tbl));
 	for (k = 0; k < NR_DVFS * NR_FREQ; k++) {
 		eem_tbl[k][1] = v[k];
@@ -1298,6 +1827,7 @@ static void mcupm_eem_apply(struct mcupm_cpufreq *m)
 	opp_tbl = eem_tbl;
 	if (!table_sane(m)) {
 		opp_tbl = fy_26g26g;
+		eb.ready = false;
 		why = "table_sane() refused the calibrated table";
 		goto refuse;
 	}
@@ -1365,6 +1895,7 @@ static int mcupm_cpufreq_probe(struct platform_device *pdev)
 		return -ENOMEM;
 	m->dev = &pdev->dev;
 	INIT_DELAYED_WORK(&m->mon, mcupm_monitor);
+	INIT_DELAYED_WORK(&eb.work, mcupm_eem_band_work);
 
 	of_property_read_u32(pdev->dev.of_node, "mediatek,cpu-level", &level);
 	if (level != 0)
@@ -1385,6 +1916,7 @@ static int mcupm_cpufreq_probe(struct platform_device *pdev)
 	mcupm_log_csram(m);
 	mbox_log_status(m, "at probe");
 	mcupm_debugfs(m);
+	mcupm_eem_band_debugfs(m);
 	ret = mcupm_read_rails(m);
 	if (ret)
 		return dev_err_probe(m->dev, ret, "reading rail voltages\n");
@@ -1448,6 +1980,8 @@ static int mcupm_cpufreq_probe(struct platform_device *pdev)
 	dev_info(m->dev, "MCUPM CPU DVFS running\n");
 	if (opp_tbl != fy_26g26g)
 		dev_warn(m->dev, "eem: firmware runs the CALIBRATED table (CSRAM equal to it after write, INIT_PTBL and DVFS_INIT); debugfs mtk-mcupm-cpufreq/eem_table\n");
+	if (eem == 2)
+		mcupm_eem_bands_start(m);
 	if (trace > 0)
 		schedule_delayed_work(&m->mon, msecs_to_jiffies(MON_PERIOD_MS));
 	return 0;
