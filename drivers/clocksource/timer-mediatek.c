@@ -13,8 +13,11 @@
 #include <linux/clocksource.h>
 #include <linux/interrupt.h>
 #include <linux/irqreturn.h>
+#include <linux/math64.h>
+#include <linux/moduleparam.h>
 #include <linux/sched_clock.h>
 #include <linux/slab.h>
+#include <linux/suspend.h>
 #include "timer-of.h"
 
 #define TIMER_CLK_EVT           (1)
@@ -129,6 +132,61 @@ static int mtk_syst_clkevt_resume(struct clock_event_device *clkevt)
 static int mtk_syst_clkevt_oneshot(struct clock_event_device *clkevt)
 {
 	return 0;
+}
+
+/*
+ * rp4pro (local test aid): wake alarm for system sleep on the system timer.
+ *
+ * timer_mediatek.s2idle_wake_ms=N (also /sys/module/timer_mediatek/parameters,
+ * runtime writable) arms the system timer for N ms when timekeeping is
+ * suspended, i.e. when the last CPU enters suspend-to-idle (or at syscore
+ * suspend), after the tick layer has shut the device down.  The SoC system
+ * timer is a wake event of its own for the MediaTek SPM (SYS_TIMER), so the
+ * alarm does not depend on the PMIC RTC, the PMIC interrupt or EINT, and it
+ * shows whether the firmware sleep path can wake at all.  When timekeeping
+ * resumes and the alarm interrupt is pending, the sleep is ended with
+ * pm_system_wakeup(); either way the timer is shut down again before the
+ * tick layer takes it back.  A wake by any interrupt restarts the full N ms
+ * on the next entry.  Default 0: nothing is armed and nothing changes.
+ */
+static unsigned int s2idle_wake_ms;
+module_param(s2idle_wake_ms, uint, 0644);
+MODULE_PARM_DESC(s2idle_wake_ms, "Arm the system timer as a wake alarm N ms into system sleep (test aid, default 0)");
+
+static bool mtk_syst_wake_armed;
+
+static void mtk_syst_clkevt_suspend(struct clock_event_device *clkevt)
+{
+	struct timer_of *to = to_timer_of(clkevt);
+	unsigned int ms = READ_ONCE(s2idle_wake_ms);
+	u64 ticks;
+
+	if (!ms)
+		return;
+
+	ticks = div_u64((u64)timer_of_rate(to) * ms, 1000);
+	ticks = clamp_t(u64, ticks, TIMER_SYNC_TICKS, U32_MAX);
+
+	mtk_syst_clkevt_next_event(ticks, clkevt);
+	mtk_syst_wake_armed = true;
+}
+
+static void mtk_syst_clkevt_wake_resume(struct clock_event_device *clkevt)
+{
+	struct timer_of *to = to_timer_of(clkevt);
+	bool pending = false;
+
+	if (!mtk_syst_wake_armed)
+		return;
+
+	mtk_syst_wake_armed = false;
+	irq_get_irqchip_state(to->of_irq.irq, IRQCHIP_STATE_PENDING, &pending);
+	mtk_syst_clkevt_shutdown(clkevt);
+
+	if (pending) {
+		pr_info("system timer wake alarm fired\n");
+		pm_system_wakeup();
+	}
 }
 
 static u64 notrace mtk_gpt_read_sched_clock(void)
@@ -290,6 +348,8 @@ static int __init mtk_syst_init(struct device_node *node)
 	to.clkevt.set_state_oneshot = mtk_syst_clkevt_oneshot;
 	to.clkevt.tick_resume = mtk_syst_clkevt_resume;
 	to.clkevt.set_next_event = mtk_syst_clkevt_next_event;
+	to.clkevt.suspend = mtk_syst_clkevt_suspend;
+	to.clkevt.resume = mtk_syst_clkevt_wake_resume;
 	to.of_irq.handler = mtk_syst_handler;
 
 	ret = timer_of_init(node, &to);
