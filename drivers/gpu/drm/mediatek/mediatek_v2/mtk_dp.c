@@ -1506,6 +1506,15 @@ void mdrv_DPTx_CheckSinkHPDEvent(struct mtk_dp *mtk_dp)
 		DPTXMSG("Read DPCD200 Fail\n");
 		return;
 	}
+	/*
+	 * rp4pro (34dp2): why the sink raised IRQ_HPD.  200 sink count, 201
+	 * DEVICE_SERVICE_IRQ_VECTOR, 202-203 lane status, 204 align, 205 sink
+	 * status (bit 0 = stream in sync); 2002-2003 / 200C-200F the ESI copies
+	 * when the sink has the extended caps.  Log only, no change.
+	 */
+	DPTXMSG("rp4pro: IRQ_HPD DPCD 200-205 %6ph, 2002-2003 %2ph, 200C-200F %4ph (ext caps %d)\n",
+		ubDPCD20x, ubDPCD2002, ubDPCD200C,
+		mtk_dp->training_info.bSinkEXTCAP_En);
 
 	sink_cnt = mdrv_DPTx_getSinkCount(mtk_dp);
 	if ((sink_cnt != mtk_dp->training_info.ubSinkCountNum) ||
