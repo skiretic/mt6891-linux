@@ -162,3 +162,18 @@
 		cooling-device = <&cpu0 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
 	};
 };
+
+/*
+ * CPU capacities: the stock fw 167 device tree values
+ * (device-snapshot/live.dts:7506-7597: A55 0xe3, A78 cpu4-6 0x36c, cpu7
+ * 0x400).  Without them the scheduler treats all eight cores as equal and
+ * parks heavy threads on the A55s.
+ */
+&cpu0 { capacity-dmips-mhz = <227>; };
+&cpu1 { capacity-dmips-mhz = <227>; };
+&cpu2 { capacity-dmips-mhz = <227>; };
+&cpu3 { capacity-dmips-mhz = <227>; };
+&cpu4 { capacity-dmips-mhz = <876>; };
+&cpu5 { capacity-dmips-mhz = <876>; };
+&cpu6 { capacity-dmips-mhz = <876>; };
+&cpu7 { capacity-dmips-mhz = <1024>; };
