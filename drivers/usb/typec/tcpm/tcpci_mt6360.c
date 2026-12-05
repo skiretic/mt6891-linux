@@ -54,6 +54,7 @@ struct mt6360_tcpc_info {
 	struct device *dev;
 	struct regulator *vbus;
 	bool vbus_on;
+	bool irq_ready;
 	int irq;
 };
 
@@ -65,6 +66,7 @@ static inline int mt6360_tcpc_write16(struct regmap *regmap,
 
 static int mt6360_tcpc_init(struct tcpci *tcpci, struct tcpci_data *tdata)
 {
+	struct mt6360_tcpc_info *mti = container_of(tdata, struct mt6360_tcpc_info, tdata);
 	struct regmap *regmap = tdata->regmap;
 	int ret;
 
@@ -161,7 +163,30 @@ static int mt6360_tcpc_init(struct tcpci *tcpci, struct tcpci_data *tdata)
 		return ret;
 
 	/* Set shipping mode off, AUTOIDLE on */
-	return regmap_write(regmap, MT6360_REG_MODECTRL2, 0x7A);
+	ret = regmap_write(regmap, MT6360_REG_MODECTRL2, 0x7A);
+	if (ret)
+		return ret;
+
+	/*
+	 * rp4pro: this hook also runs when tcpci_irq() sees the TCPC reset
+	 * (POWER_STATUS_MASK reads 0xff -> tcpm_tcpc_reset() -> tcpci_init()).
+	 * The software reset and the mask-0 write above then leave every alert
+	 * masked and the probe-time unmask is not repeated: no PD_IRQB, no
+	 * VBUS events, host attach flaps again (U4).  Once probe has wired up
+	 * the IRQ, unmask here as well; on the first call (from
+	 * tcpci_register_port(), before request_irq) stay masked.
+	 */
+	if (!mti->irq_ready)
+		return 0;
+
+	ret = mt6360_tcpc_write16(regmap, TCPC_ALERT_MASK, MT6360_ALERT_MASK);
+	if (ret)
+		return ret;
+
+	dev_info(mti->dev, "TCPC re-init: alert mask 0x%04x restored\n",
+		 (unsigned int)MT6360_ALERT_MASK);
+
+	return 0;
 }
 
 /*
@@ -281,7 +306,12 @@ static int mt6360_tcpc_probe(struct platform_device *pdev)
 	 * waits for vSafe0V.  This one alert carries both edges: VBUS
 	 * present, and VBUS gone, which TCPM takes for vSafe0V on a TCPC
 	 * without vbus_vsafe0v.
+	 *
+	 * Set irq_ready first: a TCPC reset handled from here on re-applies
+	 * the mask in mt6360_tcpc_init(); one that raced this write is
+	 * covered by the write itself.
 	 */
+	mti->irq_ready = true;
 	ret = mt6360_tcpc_write16(mti->tdata.regmap, TCPC_ALERT_MASK,
 				  MT6360_ALERT_MASK);
 	if (ret) {
