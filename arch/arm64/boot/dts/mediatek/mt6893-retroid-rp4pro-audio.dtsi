@@ -114,16 +114,18 @@
 /*
  * MTKAIF pads, identical to the stock states (live.dts): clk GPIO214/215,
  * MOSI data GPIO216/217, MOSI ch34 GPIO196, MISO GPIO218/219, MISO ch34
- * GPIO199, all mode 1 when on.  These pads are PUPD/R1R0 pins in the
- * mainline mt6893 table, so a pull needs an explicit R1R0 argument (a plain
- * bias-pull-down is rejected with "Invalid pull argument", cf. msdc1).
+ * GPIO199, all mode 1 when on.  Unlike msdc1, these pads are plain PU/PD
+ * pins in the mainline mt6893 table (mt6893_pull_type: MTK_PULL_PU_PD_TYPE
+ * for 196-199 and 214-219), so the off states use a plain bias-pull-down as
+ * stock does; an R1R0 argument (MTK_PUPD_SET_R1R0_01) is rejected there with
+ * "Invalid pull argument" (seen on run 21v for groups 216 and 218).
  */
 &pio {
 	aud_clk_mosi_off: aud-clk-mosi-off {
 		pins-mosi-clk {
 			pinmux = <0xd600>, <0xd700>;
 			input-enable;
-			bias-pull-down = <MTK_PUPD_SET_R1R0_01>;
+			bias-pull-down;
 		};
 	};
 
@@ -139,7 +141,7 @@
 		pins-mosi-dat {
 			pinmux = <0xd800>, <0xd900>;
 			input-enable;
-			bias-pull-down = <MTK_PUPD_SET_R1R0_01>;
+			bias-pull-down;
 		};
 	};
 
@@ -155,7 +157,7 @@
 		pins-mosi-ch34 {
 			pinmux = <0xc400>;
 			input-enable;
-			bias-pull-down = <MTK_PUPD_SET_R1R0_01>;
+			bias-pull-down;
 		};
 	};
 
@@ -171,7 +173,7 @@
 		pins-miso-dat0 {
 			pinmux = <0xda00>;
 			input-enable;
-			bias-pull-down = <MTK_PUPD_SET_R1R0_01>;
+			bias-pull-down;
 		};
 		pins-miso-dat1 {
 			pinmux = <0xdb00>;
@@ -192,7 +194,7 @@
 		pins-miso-ch34 {
 			pinmux = <0xc700>;
 			input-enable;
-			bias-pull-down = <MTK_PUPD_SET_R1R0_01>;
+			bias-pull-down;
 		};
 	};
 
