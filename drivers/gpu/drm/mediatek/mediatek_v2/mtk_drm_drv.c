@@ -259,9 +259,11 @@ void mtk_atomic_state_put_queue(struct drm_atomic_commit *state)
 	unsigned long flags;
 
 	spin_lock_irqsave(&mtk_drm->unreference.lock, flags);
-	list_add_tail(&mtk_state->list, &mtk_drm->unreference.list);
+	if (list_empty(&mtk_state->list))
+		list_add_tail(&mtk_state->list, &mtk_drm->unreference.list);
+	else	/* rp4pro: still queued (by the commit's other CRTC): not the last ref */
+		refcount_dec(&state->ref.refcount);
 	spin_unlock_irqrestore(&mtk_drm->unreference.lock, flags);
-
 	schedule_work(&mtk_drm->unreference.work);
 }
 
@@ -288,16 +290,14 @@ static void mtk_unreference_work(struct work_struct *work)
 	struct mtk_drm_private *mtk_drm =
 		container_of(work, struct mtk_drm_private, unreference.work);
 	unsigned long flags;
-	struct mtk_atomic_state *state, *tmp;
+	struct mtk_atomic_state *state;
 
-	/*
-	 * framebuffers cannot be unreferenced in atomic context.
-	 * Therefore, only hold the spinlock when iterating unreference_list,
-	 * and drop it when doing the unreference.
-	 */
+	/* framebuffers cannot be unreferenced in atomic context: put outside the lock */
+	/* rp4pro: list_del_init, so that a later cmdq callback can queue it again */
 	spin_lock_irqsave(&mtk_drm->unreference.lock, flags);
-	list_for_each_entry_safe(state, tmp, &mtk_drm->unreference.list, list) {
-		list_del(&state->list);
+	while ((state = list_first_entry_or_null(&mtk_drm->unreference.list,
+						  struct mtk_atomic_state, list))) {
+		list_del_init(&state->list);
 		spin_unlock_irqrestore(&mtk_drm->unreference.lock, flags);
 		drm_atomic_commit_put(&state->base);
 		spin_lock_irqsave(&mtk_drm->unreference.lock, flags);
