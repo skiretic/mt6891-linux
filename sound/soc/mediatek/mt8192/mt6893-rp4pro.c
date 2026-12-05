@@ -18,6 +18,11 @@
  * tree.  The ADDA_CH34 link (MTKAIF ch3 -> DAC_3RD -> LINEOUT L) is kept
  * for completeness but drives nothing on this board.
  *
+ * Capture (one analog mic, stock "builtin_Mic_SingleMic"; headset mic on AIN1):
+ *
+ *   AIN0 (MICBIAS0) / AIN1 (MICBIAS1) -> PGA_L -> ADC_L -> UL_SRC -> MISO0/1
+ *     -> MTKAIF -> AFE ADDA UL -> UL1 memif -> Capture_1
+ *
  * Headset detection is the MT6359 ACCDET block (mediatek,accdet).
  *
  * The AFE connection matrix (e.g. "ADDA_DL_CH1 DL1_CH1") and the codec muxes
@@ -163,6 +168,11 @@ SND_SOC_DAILINK_DEFS(playback1,
 		     DAILINK_COMP_ARRAY(COMP_DUMMY()),
 		     DAILINK_COMP_ARRAY(COMP_EMPTY()));
 
+SND_SOC_DAILINK_DEFS(capture1,
+		     DAILINK_COMP_ARRAY(COMP_CPU("UL1")),
+		     DAILINK_COMP_ARRAY(COMP_DUMMY()),
+		     DAILINK_COMP_ARRAY(COMP_EMPTY()));
+
 /* BE: codecs come from the device tree (link-name + codec { sound-dai }) */
 SND_SOC_DAILINK_DEFS(adda,
 		     DAILINK_COMP_ARRAY(COMP_CPU("ADDA")),
@@ -186,12 +196,26 @@ static struct snd_soc_dai_link rp4pro_dai_links[] = {
 		.ops = &mtk_soundcard_common_playback_ops,
 		SND_SOC_DAILINK_REG(playback1),
 	},
+	{
+		/* UL1 memif <- ADDA UL (MTKAIF MISO0/1 <- MT6359 ADC_L) */
+		.name = "Capture_1",
+		.stream_name = "Capture_1",
+		.trigger = { SND_SOC_DPCM_TRIGGER_PRE,
+			     SND_SOC_DPCM_TRIGGER_PRE },
+		.dynamic = 1,
+		.capture_only = 1,
+		.ops = &mtk_soundcard_common_capture_ops,
+		SND_SOC_DAILINK_REG(capture1),
+	},
 	/* Back ends */
 	{
-		/* MTKAIF ch1/2 -> AIF1 -> DACL/DACR -> HPL/HPR (jack + amps) */
+		/*
+		 * Playback: MTKAIF ch1/2 -> AIF1 -> DACL/DACR -> HPL/HPR
+		 * (jack + amps).  Capture: MT6359 AIF1 Capture (ADC_L via
+		 * MISO0/1) -> MTKAIF -> ADDA UL.
+		 */
 		.name = "ADDA_BE",
 		.no_pcm = 1,
-		.playback_only = 1,
 		.ignore_suspend = 1,
 		.init = rp4pro_mt6359_init,
 		.ops = &rp4pro_adda_ops,
@@ -301,6 +325,9 @@ static int rp4pro_soc_card_probe(struct mtk_soc_card_data *soc_card_data,
 
 static const unsigned int rp4pro_pcm_playback_channels[] = { 1, 2 };
 static const unsigned int rp4pro_pcm_playback_rates[] = { 44100, 48000 };
+/* One mic; 2 channels = the same mic twice (UL1_CH1/CH2 <- ADDA_UL_CH1). */
+static const unsigned int rp4pro_pcm_capture_channels[] = { 1, 2 };
+static const unsigned int rp4pro_pcm_capture_rates[] = { 48000 };
 
 static const struct mtk_pcm_constraints_data rp4pro_pcm_constraints[] = {
 	[MTK_CONSTRAINT_PLAYBACK] = {
@@ -311,6 +338,16 @@ static const struct mtk_pcm_constraints_data rp4pro_pcm_constraints[] = {
 		.rates = &(const struct snd_pcm_hw_constraint_list) {
 			.list = rp4pro_pcm_playback_rates,
 			.count = ARRAY_SIZE(rp4pro_pcm_playback_rates),
+		},
+	},
+	[MTK_CONSTRAINT_CAPTURE] = {
+		.channels = &(const struct snd_pcm_hw_constraint_list) {
+			.list = rp4pro_pcm_capture_channels,
+			.count = ARRAY_SIZE(rp4pro_pcm_capture_channels),
+		},
+		.rates = &(const struct snd_pcm_hw_constraint_list) {
+			.list = rp4pro_pcm_capture_rates,
+			.count = ARRAY_SIZE(rp4pro_pcm_capture_rates),
 		},
 	},
 };
