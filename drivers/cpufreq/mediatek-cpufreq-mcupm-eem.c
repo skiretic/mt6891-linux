@@ -805,6 +805,113 @@ const char *mcupm_eem_effective(u16 *eff)
 	return NULL;
 }
 
+/*
+ * Image 35 (run-time temperature bands): the effective table of one domain
+ * for @guard steps, from the same raw INIT02 codes and with the same rules as
+ * eem_clamp(): cand = raw + guard; a cand more than MAX_DROP under nominal =
+ * refused; eff = min(nominal, max(cand, 600 mV)); non-rising toward the
+ * faster OPPs; then the final checks of eem_apply_refusal().  -1 = every OPP
+ * passes, else the first failing OPP.
+ */
+static_assert(GUARD_WARM == MCUPM_EEM_GUARD_WARM && GUARD_COLD == MCUPM_EEM_GUARD_COLD);
+
+static int eem_band_calc(const struct eem_dom *dm, u32 guard, u16 *out)
+{
+	int i;
+
+	for (i = 0; i < EEM_NR_FREQ; i++) {
+		u32 cand = EEM_TO_STEPS(dm->raw[i]) + guard;
+
+		if (!dm->raw[i] || cand + MAX_DROP_STEPS < dm->nom[i])
+			return i;
+		out[i] = min_t(u32, dm->nom[i], max_t(u32, cand, FLOOR_STEPS));
+	}
+	for (i = EEM_NR_FREQ - 1; i > 0; i--)
+		if (out[i] > out[i - 1])
+			out[i - 1] = out[i];
+	for (i = 0; i < EEM_NR_FREQ; i++) {
+		u32 cand = EEM_TO_STEPS(dm->raw[i]) + guard;
+
+		if (out[i] > dm->nom[i] || out[i] < FLOOR_STEPS ||
+		    out[i] + MAX_DROP_STEPS < dm->nom[i] ||
+		    out[i] < min_t(u32, dm->nom[i], cand) ||
+		    (i && out[i] > out[i - 1]))
+			return i;
+	}
+	return -1;
+}
+
+/*
+ * Image 35: the whole 64-entry table for one guard (all four domains), only
+ * if the boot result itself is accepted (eem_apply_refusal() == NULL), the
+ * guard is one of the two the rules know (3 or 8 steps), every domain passes
+ * eem_band_calc(), and the table for each domain's boot guard is exactly the
+ * boot table (the same rules, computed twice).  Otherwise the reason, @eff
+ * untouched.
+ */
+const char *mcupm_eem_band_table(u32 guard, u16 *eff)
+{
+	u16 t[EEM_NR_DVFS * EEM_NR_FREQ];
+	const char *why = eem_apply_refusal();
+	int d;
+
+	if (why)
+		return why;
+	if (guard != GUARD_WARM && guard != GUARD_COLD)
+		return "band guard is neither 3 nor 8 steps";
+	for (d = 0; d < EEM_NR_DVFS; d++) {
+		const struct eem_dom *dm = &E.d[d];
+		u16 *o = t + d * EEM_NR_FREQ;
+
+		if (eem_band_calc(dm, guard, o) >= 0)
+			return "a band table breaks the clamp rules";
+		if (guard == dm->guard && memcmp(o, dm->eff, sizeof(dm->eff)))
+			return "the band table for the boot guard differs from the boot table";
+	}
+	memcpy(eff, t, sizeof(t));
+	return NULL;
+}
+
+/* Image 35: the guard (steps) the boot table of domain @d was computed with */
+u32 mcupm_eem_guard(int d)
+{
+	return d >= 0 && d < EEM_NR_DVFS ? E.d[d].guard : 0;
+}
+
+/*
+ * Image 35: coldest and hottest zone of domain @d now (mC).  LL: cpu-little0..3,
+ * L and B: cpu-big0..3 (as at boot), CCI: all eight (the vendor reads one "CCI
+ * max temp" word whose sensor set is unknown; the union is the cautious
+ * choice both ways).  0 when every zone read, -ENODEV when one did not
+ * (@tmin/@tmax then cover the zones that did, INT_MAX/INT_MIN if none).
+ */
+int mcupm_eem_temps(int d, int *tmin, int *tmax)
+{
+	int g, z, ret = 0;
+
+	*tmin = INT_MAX;
+	*tmax = INT_MIN;
+	if (d < 0 || d >= EEM_NR_DVFS)
+		return -EINVAL;
+	for (g = 0; g < 2; g++) {
+		if (d != 3 && g != eem_cfg[d].big)
+			continue;
+		for (z = 0; z < 4; z++) {
+			struct thermal_zone_device *tz;
+			int t;
+
+			tz = thermal_zone_get_zone_by_name(eem_zone[g][z]);
+			if (IS_ERR_OR_NULL(tz) || thermal_zone_get_temp(tz, &t)) {
+				ret = -ENODEV;
+				continue;
+			}
+			*tmin = min(*tmin, t);
+			*tmax = max(*tmax, t);
+		}
+	}
+	return ret;
+}
+
 /* ----------------------------------------------------------------- report */
 
 static void __printf(3, 4) eem_out(struct seq_file *s, struct device *dev,
