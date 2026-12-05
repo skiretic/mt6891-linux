@@ -882,6 +882,16 @@ config CHARGER_SGM41542
 	help
 	  Say Y to enable support for the SGM41542 battery charger.
 
+config CHARGER_RP4PRO_SGM41513
+	tristate "Retroid Pocket 4 Pro: SGM41513 second charger kept off"
+	depends on I2C && OF
+	help
+	  The Retroid Pocket 4 Pro has a second charger, an SGM41513, next
+	  to the MT6360.  Its vendor algorithm is not in mainline, so this
+	  driver puts it into one fixed safe state at probe: charging
+	  disabled (CHG_CONFIG 0), I2C watchdog off, charge voltage 4.208 V.
+	  No power_supply, IRQ or GPIO.  Say Y on that handheld.
+
 config CHARGER_SMB347
 	tristate "Summit Microelectronics SMB3XX Battery Charger"
 	depends on I2C
