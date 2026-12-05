@@ -24,9 +24,17 @@
  * descendant of the bus node for that property, so a vbus-supply anywhere
  * below i2c5 makes the bus wait for the charger behind it (image 23u).
  *
- * PDOs as chopin's working TCPM node (5 V only, USB comm, no data-swap or
- * dual-role flags advertised); try-power-role sink so a dual-role partner
- * (a Mac's USB-C port) leaves this port in the device role.
+ * Sink PDO as chopin's working TCPM node (5 V only, USB comm).  Source
+ * PDO 5 V 1 A with stock's Source_Capabilities flags (image 33): dual-role
+ * power, USB comm, dual-role data.  Stock's type_c_port0 dpm_caps
+ * (live.dts; log "dpm_caps = 0x0000e18b") set local_dr_power,
+ * local_dr_data and local_usb_comm, not local_ext_power or
+ * local_usb_suspend, and its PD stack ORs exactly those flags into source
+ * PDO 0.  Without dual-role power the PM1562 monitor never asked for
+ * PR_Swap (image 32dp, FINDINGS D17) and the handheld kept powering it;
+ * TCPM accepts PR_Swap on this dual-role port and keeps the data role.
+ * try-power-role sink so a dual-role partner (a Mac's USB-C port) leaves
+ * this port in the device role.
  *
  * DisplayPort alt mode, USB-C side only (image 32dp = stages S1 + S2 of
  * research/dp-altmode.md; no DP TX, no HPD yet):
@@ -72,7 +80,7 @@
 			data-role = "dual";
 			power-role = "dual";
 			try-power-role = "sink";
-			source-pdos = <PDO_FIXED(5000, 1000, PDO_FIXED_USB_COMM)>;
+			source-pdos = <PDO_FIXED(5000, 1000, PDO_FIXED_DUAL_ROLE | PDO_FIXED_USB_COMM | PDO_FIXED_DATA_SWAP)>;
 			sink-pdos = <PDO_FIXED(5000, 3000, PDO_FIXED_USB_COMM)>;
 			op-sink-microwatt = <15000000>;
 
