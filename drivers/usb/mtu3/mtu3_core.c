@@ -384,8 +384,18 @@ void mtu3_stop(struct mtu3 *mtu)
 
 	mtu3_intr_disable(mtu);
 
-	if (mtu->softconnect)
+	if (mtu->softconnect) {
 		mtu3_dev_on_off(mtu, 0);
+		/*
+		 * rp4pro: mtu3_dev_on_off() clears softconnect since the chopin
+		 * suspend change.  Across a stop the flag is the gadget's
+		 * request, which mtu3_start() has to act on (as
+		 * mtu3_gadget_pullup() saves it while the device is inactive).
+		 * Without this a host -> device role switch came back with no
+		 * pullup: UDC "not attached", the gadget gone until a reboot.
+		 */
+		mtu->softconnect = 1;
+	}
 
 	mtu->is_active = 0;
 	mtu3_dev_power_down(mtu);
