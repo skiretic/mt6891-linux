@@ -6046,6 +6046,241 @@ void mtk_crtc_prepare_instr(struct drm_crtc *crtc)
 }
 #endif
 
+/*
+ * rp4pro: the first enable of CRTC0 takes over the path LK left streaming
+ * (mtk_dsi_probe() presets output_en, the panel is adopted).  Re-routing the
+ * mutex/mmsys and reprogramming OVL/RDMA/PQ under that live frame glitches
+ * every boot (2-3 underflow lines) and on many boots wedges OVL0_2L in its
+ * warm reset with an SMI read outstanding: endless OVL underflow / RDMA
+ * abnormal, PQ counters frozen at 1/1, DSI line counters 0
+ * (research/display-adopt.md).  Stop and reset LK's stream first, with CPU
+ * writes only:
+ *  1. DSI: command mode, DSI_START = 0, wait for idle (frame boundary), engine
+ *     reset, output_en = false (mtk_dsi_lk_takeover_stop());
+ *  2. each comp the vendor .stop resets, the same register writes as that
+ *     .stop (mtk_ovl_stop, mtk_rdma_stop, mtk_aal_stop, mtk_gamma_stop,
+ *     mtk_postmask_stop; COLOR, CCORR and DITHER stops write no register);
+ *  3. MMSYS software reset of OVL0_2L, OVL0 and RDMA0
+ *     (mtk_crtc_lk_takeover_mmsys_reset(), register map inferred, see there);
+ *  4. mutex off, mmsys mout and mutex mods removed
+ *     (mtk_crtc_disconnect_default_path(), CPU writes in video mode).
+ * The normal enable then connects and configures a stopped path and the
+ * encoder enable does the full DSI bring-up.  The panel is not re-initialised.
+ * Runs once per boot (the first CRTC0 enable, which is the fbcon modeset),
+ * after the clocks are prepared and before the trigger loop starts and the
+ * path is connected and configured.  The "found:" line logs what LK left.
+ */
+#define RP4_OVL_INTEN		0x004	/* DISP_REG_OVL_INTEN */
+#define RP4_OVL_INTSTA		0x008	/* DISP_REG_OVL_INTSTA */
+#define RP4_OVL_EN		0x00c	/* DISP_REG_OVL_EN */
+#define RP4_OVL_RST		0x014	/* DISP_REG_OVL_RST */
+#define RP4_OVL_FLOW_CTRL_DBG	0x240	/* DISP_REG_OVL_FLOW_CTRL_DBG */
+#define RP4_OVL_ADDCON_DBG	0x244	/* DISP_REG_OVL_ADDCON_DBG */
+#define RP4_OVL_RDMA0_DBG	0x24c	/* layer 0 RDMA status */
+#define RP4_RDMA_INT_ENABLE	0x000	/* DISP_REG_RDMA_INT_ENABLE */
+#define RP4_RDMA_INT_STATUS	0x004	/* DISP_REG_RDMA_INT_STATUS */
+#define RP4_RDMA_GLOBAL_CON	0x010	/* DISP_REG_RDMA_GLOBAL_CON */
+#define RP4_RDMA_SOFT_RESET	BIT(4)	/* RDMA_SOFT_RESET */
+#define RP4_PQ_EN		0x000	/* DISP_AAL_EN, DISP_GAMMA_EN, DISP_POSTMASK_EN */
+#define RP4_POSTMASK_INTEN	0x008	/* DISP_POSTMASK_INTEN */
+#define RP4_POSTMASK_INTSTA	0x00c	/* DISP_POSTMASK_INTSTA */
+
+static int mtk_crtc_lk_takeover_state(struct mtk_drm_crtc *mtk_crtc,
+				      char *buf, int len)
+{
+	struct mtk_ddp_comp *comp;
+	int i, j, n = 0;
+
+	for_each_comp_in_cur_crtc_path(comp, mtk_crtc, i, j) {
+		if (!comp->regs)
+			continue;
+		switch (mtk_ddp_comp_get_type(comp->id)) {
+		case MTK_DISP_OVL:
+			n += scnprintf(buf + n, len - n,
+				       " %s EN %#x FLOW_CTRL_DBG %#x ADDCON_DBG %#x L0_RDMA_DBG %#x;",
+				       mtk_dump_comp_str(comp),
+				       readl(comp->regs + RP4_OVL_EN),
+				       readl(comp->regs + RP4_OVL_FLOW_CTRL_DBG),
+				       readl(comp->regs + RP4_OVL_ADDCON_DBG),
+				       readl(comp->regs + RP4_OVL_RDMA0_DBG));
+			break;
+		case MTK_DISP_RDMA:
+			n += scnprintf(buf + n, len - n,
+				       " %s GLOBAL_CON %#x INT_STATUS %#x;",
+				       mtk_dump_comp_str(comp),
+				       readl(comp->regs + RP4_RDMA_GLOBAL_CON),
+				       readl(comp->regs + RP4_RDMA_INT_STATUS));
+			break;
+		default:
+			break;
+		}
+	}
+	return n;
+}
+
+/*
+ * OVL_RST alone does not clear a wedged OVL0_2L (a CRTC disable/enable, which
+ * pulses it, left a storm running: captures/storm2/23-cold3-fbblank.txt), so
+ * the stopped engines also get the MMSYS software reset.  MT6893 register and
+ * bits are INFERRED, not from a MediaTek source for this SoC: on the sibling
+ * MT8192 and MT8186 (mainline mtk-mmsys, dt-bindings/reset) MMSYS_SW0_RST_B
+ * is at +0x160 behind CG_CON0 at +0x100 and its bits are the CG_CON0 gate
+ * bits (DSI0 15 / 19 there); MT6893 reads 0xffffffff at +0x160/+0x164/+0x168
+ * (active-low, nothing held) and its CG bits are OVL0 = CG0 2,
+ * OVL0_2L = CG0 16, RDMA0 = CG1 8 (clk-mt6893-mm.c).  Only done if both
+ * registers read 0xffffffff; the readbacks are logged.  A reset may clear
+ * what mtk_ovl_prepare()/mtk_rdma_prepare() wrote by CPU (the bypass-shadow
+ * bits of OVL_EN and of RDMA +0xbc, mt6873 data): those registers are saved
+ * and written back.
+ */
+#define RP4_MMSYS_SW0_RST_B	0x160
+#define RP4_MMSYS_SW1_RST_B	0x164
+#define RP4_RDMA_SHADOW_UPDATE	0x0bc	/* mt6873_rdma_driver_data.shadow_update_reg */
+
+static void mtk_crtc_lk_takeover_mmsys_reset(struct mtk_drm_crtc *mtk_crtc,
+					     char *buf, int len)
+{
+	void __iomem *cfg = mtk_crtc->config_regs;
+	struct mtk_ddp_comp *comp, *ovl[2] = { NULL, NULL }, *rdma = NULL;
+	u32 m0 = 0, m1 = 0, r0, r1, a0, a1, d0, d1, en[2] = { 0, 0 }, sh = 0;
+	int i, j;
+
+	for_each_comp_in_cur_crtc_path(comp, mtk_crtc, i, j) {
+		if (!comp->regs)
+			continue;
+		if (comp->id == DDP_COMPONENT_OVL0_2L) {
+			m0 |= BIT(16);
+			ovl[0] = comp;
+		} else if (comp->id == DDP_COMPONENT_OVL0) {
+			m0 |= BIT(2);
+			ovl[1] = comp;
+		} else if (comp->id == DDP_COMPONENT_RDMA0) {
+			m1 |= BIT(8);
+			rdma = comp;
+		}
+	}
+	if (!cfg || (!m0 && !m1)) {
+		scnprintf(buf, len, "MMSYS reset skipped (no config regs or no OVL0/OVL0_2L/RDMA0)");
+		return;
+	}
+	r0 = readl(cfg + RP4_MMSYS_SW0_RST_B);
+	r1 = readl(cfg + RP4_MMSYS_SW1_RST_B);
+	if (r0 != 0xffffffff || r1 != 0xffffffff) {
+		scnprintf(buf, len, "MMSYS reset skipped: SW0_RST_B %#x SW1_RST_B %#x (expected 0xffffffff)",
+			  r0, r1);
+		return;
+	}
+	for (i = 0; i < 2; i++)
+		if (ovl[i])
+			en[i] = readl(ovl[i]->regs + RP4_OVL_EN);
+	if (rdma)
+		sh = readl(rdma->regs + RP4_RDMA_SHADOW_UPDATE);
+
+	writel(r0 & ~m0, cfg + RP4_MMSYS_SW0_RST_B);
+	writel(r1 & ~m1, cfg + RP4_MMSYS_SW1_RST_B);
+	a0 = readl(cfg + RP4_MMSYS_SW0_RST_B);
+	a1 = readl(cfg + RP4_MMSYS_SW1_RST_B);
+	usleep_range(1000, 1100);
+	writel(r0, cfg + RP4_MMSYS_SW0_RST_B);
+	writel(r1, cfg + RP4_MMSYS_SW1_RST_B);
+	d0 = readl(cfg + RP4_MMSYS_SW0_RST_B);
+	d1 = readl(cfg + RP4_MMSYS_SW1_RST_B);
+
+	for (i = 0; i < 2; i++)
+		if (ovl[i])
+			writel(en[i] & ~0x1, ovl[i]->regs + RP4_OVL_EN);
+	if (rdma)
+		writel(sh, rdma->regs + RP4_RDMA_SHADOW_UPDATE);
+
+	scnprintf(buf, len,
+		  "MMSYS reset SW0_RST_B mask %#x SW1_RST_B mask %#x: asserted %#x %#x, released %#x %#x; restored OVL0_2L EN %#x OVL0 EN %#x RDMA0 +0xbc %#x",
+		  m0, m1, a0, a1, d0, d1, en[0] & ~0x1, en[1] & ~0x1, sh);
+}
+
+static void mtk_crtc_lk_takeover(struct mtk_drm_crtc *mtk_crtc)
+{
+	static bool done;
+	struct drm_crtc *crtc = &mtk_crtc->base;
+	struct mtk_ddp_comp *comp, *output_comp;
+	char *buf;
+	int i, j, ret;
+	const int len = 640;
+
+	if (done || drm_crtc_index(crtc) != 0)
+		return;
+	done = true;
+
+	output_comp = mtk_ddp_comp_request_output(mtk_crtc);
+	if (!output_comp || mtk_crtc->is_dual_pipe ||
+	    mtk_crtc_is_frame_trigger_mode(crtc)) {
+		pr_info("rp4pro: crtc0 LK takeover: skipped (output %s, dual pipe %d, cmd mode %d)\n",
+			output_comp ? mtk_dump_comp_str(output_comp) : "none",
+			mtk_crtc->is_dual_pipe,
+			mtk_crtc_is_frame_trigger_mode(crtc));
+		return;
+	}
+	buf = kmalloc(len, GFP_KERNEL);
+	if (!buf)
+		return;
+
+	/* 0. what LK left, before any write */
+	mtk_crtc_lk_takeover_state(mtk_crtc, buf, len);
+	pr_info("rp4pro: crtc0 LK takeover: found:%s\n", buf);
+
+	/* 1. DSI */
+	ret = mtk_dsi_lk_takeover_stop(output_comp, buf, len);
+	if (ret) {
+		pr_info("rp4pro: crtc0 LK takeover: skipped, %s not left running (%d)\n",
+			mtk_dump_comp_str(output_comp), ret);
+		kfree(buf);
+		return;
+	}
+	pr_info("rp4pro: crtc0 LK takeover: stopped %s\n", buf);
+
+	/* 2. the register writes of the vendor .stop of each comp, by CPU */
+	for_each_comp_in_cur_crtc_path(comp, mtk_crtc, i, j) {
+		if (!comp->regs)
+			continue;
+		switch (mtk_ddp_comp_get_type(comp->id)) {
+		case MTK_DISP_OVL:
+			writel(0, comp->regs + RP4_OVL_INTEN);
+			mtk_ddp_write_mask_cpu(comp, 0, RP4_OVL_EN, 0x1);
+			writel(1, comp->regs + RP4_OVL_RST);
+			writel(0, comp->regs + RP4_OVL_INTSTA);
+			writel(0, comp->regs + RP4_OVL_RST);
+			break;
+		case MTK_DISP_RDMA:
+			writel(0, comp->regs + RP4_RDMA_INT_ENABLE);
+			writel(RP4_RDMA_SOFT_RESET, comp->regs + RP4_RDMA_GLOBAL_CON);
+			writel(0, comp->regs + RP4_RDMA_GLOBAL_CON);
+			writel(0, comp->regs + RP4_RDMA_INT_STATUS);
+			break;
+		case MTK_DISP_AAL:
+		case MTK_DISP_GAMMA:
+			writel(0, comp->regs + RP4_PQ_EN);
+			break;
+		case MTK_DISP_POSTMASK:
+			writel(0, comp->regs + RP4_POSTMASK_INTEN);
+			writel(0, comp->regs + RP4_PQ_EN);
+			writel(0, comp->regs + RP4_POSTMASK_INTSTA);
+			break;
+		default:
+			break;
+		}
+	}
+
+	/* 3. hardware reset of OVL0_2L, OVL0 and RDMA0 through MMSYS */
+	mtk_crtc_lk_takeover_mmsys_reset(mtk_crtc, buf, len);
+	pr_info("rp4pro: crtc0 LK takeover: %s\n", buf);
+
+	/* 4. mutex and mmsys routing */
+	mtk_crtc_disconnect_default_path(mtk_crtc);
+
+	mtk_crtc_lk_takeover_state(mtk_crtc, buf, len);
+	pr_info("rp4pro: crtc0 LK takeover: path stopped and reset, now:%s\n", buf);
+	kfree(buf);
+}
+
 void mtk_drm_crtc_enable(struct drm_crtc *crtc)
 {
 	struct mtk_drm_crtc *mtk_crtc = to_mtk_crtc(crtc);
@@ -6106,6 +6341,9 @@ void mtk_drm_crtc_enable(struct drm_crtc *crtc)
 	if (disp_helper_get_stage() == DISP_HELPER_STAGE_NORMAL)
 		mtk_crtc_prepare_instr(crtc);
 #endif
+
+	/* 3.1 rp4pro: first CRTC0 enable: stop the path LK left streaming */
+	mtk_crtc_lk_takeover(mtk_crtc);
 
 	/* 4. start trigger loop first to keep gce alive */
 	if (mtk_crtc_with_trigger_loop(crtc)) {
