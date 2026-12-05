@@ -38,6 +38,16 @@
 /* MT6360_REG_CTDCTRL2 */
 #define MT6360_RPONESHOT_ENABLE	BIT(6)
 
+/*
+ * The alerts tcpci_init() puts in its private alert_mask for this chip
+ * (controls_vbus is always set, no vbus_vsafe0v): 0x007f.  Keep in step
+ * with tcpci_init().
+ */
+#define MT6360_ALERT_MASK	(TCPC_ALERT_TX_SUCCESS | TCPC_ALERT_TX_FAILED | \
+				 TCPC_ALERT_TX_DISCARDED | TCPC_ALERT_RX_STATUS | \
+				 TCPC_ALERT_RX_HARD_RST | TCPC_ALERT_CC_STATUS | \
+				 TCPC_ALERT_POWER_STATUS)
+
 struct mt6360_tcpc_info {
 	struct tcpci_data tdata;
 	struct tcpci *tcpci;
@@ -255,20 +265,32 @@ static int mt6360_tcpc_probe(struct platform_device *pdev)
 	 * VBUS stays at 5 V.
 	 *
 	 * Unmask what tcpci_init() asks for.
+	 *
+	 * rp4pro: that includes TCPC_ALERT_POWER_STATUS.  tcpci_init() keeps
+	 * its mask in the private tcpci->alert_mask, so the list is repeated
+	 * here, and the chopin copy left out the bit tcpci_init() adds because
+	 * tcpci_parse_config() always sets controls_vbus.  tcpci_init() also
+	 * programs TCPC_POWER_STATUS_MASK = VBUS_PRES, so the TCPC raised the
+	 * VBUS alert but never pulled PD_IRQB for it (ALERT_MASK 0x007d).
+	 * tcpci_irq() handles a pending power-status bit whenever some other
+	 * alert fires, which is enough next to a PD source (CC and RX alerts
+	 * keep coming) but not when this port is the source of a plain USB
+	 * device: after the OTG boost comes up nothing else interrupts, TCPM
+	 * never sees VBUS, SRC_ATTACHED times out after tPSSourceOn and the
+	 * port flaps; a stale "VBUS on" can then hold SRC_ATTACH_WAIT, which
+	 * waits for vSafe0V.  This one alert carries both edges: VBUS
+	 * present, and VBUS gone, which TCPM takes for vSafe0V on a TCPC
+	 * without vbus_vsafe0v.
 	 */
-	{
-		u16 mask = TCPC_ALERT_TX_SUCCESS | TCPC_ALERT_TX_FAILED |
-			   TCPC_ALERT_TX_DISCARDED | TCPC_ALERT_RX_STATUS |
-			   TCPC_ALERT_RX_HARD_RST | TCPC_ALERT_CC_STATUS;
-
-		ret = mti->tdata.regmap ? mt6360_tcpc_write16(mti->tdata.regmap,
-							TCPC_ALERT_MASK, mask) : -ENODEV;
-		if (ret) {
-			dev_err(mti->dev, "Failed to unmask alerts\n");
-			tcpci_unregister_port(mti->tcpci);
-			return ret;
-		}
+	ret = mt6360_tcpc_write16(mti->tdata.regmap, TCPC_ALERT_MASK,
+				  MT6360_ALERT_MASK);
+	if (ret) {
+		dev_err(mti->dev, "Failed to unmask alerts\n");
+		tcpci_unregister_port(mti->tcpci);
+		return ret;
 	}
+	dev_info(mti->dev, "alert mask 0x%04x (power status on)\n",
+		 (unsigned int)MT6360_ALERT_MASK);
 
 	device_init_wakeup(&pdev->dev, true);
 	platform_set_drvdata(pdev, mti);
