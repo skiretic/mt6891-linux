@@ -33,4 +33,24 @@ const char *mcupm_eem_effective(u16 *eff);
 /* the same report as the boot log (debugfs mtk-mcupm-cpufreq/eem) */
 void mcupm_eem_show(struct seq_file *s);
 
+/*
+ * Image 35, run-time temperature bands.  The two guards the rules know, in
+ * PMIC steps of 6.25 mV over the raw INIT02 code: +3 (18.75 mV, stock's hot
+ * offset; ours at every temperature above the cold band) and +8 (50 mV,
+ * stock's offset at <= 18 C).
+ */
+#define MCUPM_EEM_GUARD_WARM	3
+#define MCUPM_EEM_GUARD_COLD	8
+/*
+ * NULL and @eff (64 vproc steps, domain-major) = the effective table for
+ * @guard, computed from the boot's raw codes with the boot rules, only if the
+ * boot result is accepted (as mcupm_eem_effective()) and every domain passes;
+ * otherwise the reason, @eff untouched.
+ */
+const char *mcupm_eem_band_table(u32 guard, u16 *eff);
+/* the guard (steps) domain @d's boot table was computed with; 0 if none */
+u32 mcupm_eem_guard(int d);
+/* coldest/hottest zone of domain @d in mC; 0 if all its zones read, else -ENODEV */
+int mcupm_eem_temps(int d, int *tmin, int *tmax);
+
 #endif
