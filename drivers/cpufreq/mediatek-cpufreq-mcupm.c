@@ -58,6 +58,8 @@
 #include <linux/spmi.h>
 #include <linux/workqueue.h>
 
+#include "mediatek-cpufreq-mcupm-eem.h"
+
 static int mode;
 module_param(mode, int, 0444);
 MODULE_PARM_DESC(mode, "0: read-only probe (default), 1: ping MCUPM, start DVFS, register cpufreq, 2: as 1 without the ping");
@@ -70,6 +72,15 @@ static const struct kernel_param_ops mcupm_trace_ops = {
 };
 module_param_cb(trace, &mcupm_trace_ops, &trace, 0644);
 MODULE_PARM_DESC(trace, "request/read-back lines the monitor may still log to dmesg (0: monitor off); writable");
+
+/*
+ * Per-chip voltage calibration (SVS/EEM INIT02, mediatek-cpufreq-mcupm-eem.c).
+ * Image 28e computes and logs only: nothing it computes reaches the table
+ * below or the CSRAM (eem=2 is not built in and behaves as 1).
+ */
+static int eem;
+module_param(eem, int, 0444);
+MODULE_PARM_DESC(eem, "SVS/EEM: 0 nominal, not run (default), 1 compute and log, 2 apply (not in this image: as 1)");
 
 /* ------------------------------------------------------------ CSRAM layout */
 #define CSRAM_SIZE		0x1400
@@ -1117,6 +1128,19 @@ static int mcupm_fwlog_show(struct seq_file *s, void *unused)
 }
 DEFINE_SHOW_ATTRIBUTE(mcupm_fwlog);
 
+/* the EEM report, then whether the CSRAM still holds the nominal table */
+static int mcupm_eem_dbg_show(struct seq_file *s, void *unused)
+{
+	struct mcupm_cpufreq *m = s->private;
+
+	mcupm_eem_show(s);
+	seq_printf(s, "csram guards + OPP table == nominal FY_26G26G: %s (mode %d, cpufreq %s)\n",
+		   csram_intact(m) ? "yes" : "NO", mode,
+		   mcf == m ? "registered" : "not registered");
+	return 0;
+}
+DEFINE_SHOW_ATTRIBUTE(mcupm_eem_dbg);
+
 static void mcupm_debugfs(struct mcupm_cpufreq *m)
 {
 	int i, n = CSRAM_SIZE / 4;
@@ -1136,6 +1160,7 @@ static void mcupm_debugfs(struct mcupm_cpufreq *m)
 	debugfs_create_file("notify", 0400, m->dbg, m, &mcupm_notify_fops);
 	debugfs_create_file("state", 0400, m->dbg, m, &mcupm_state_fops);
 	debugfs_create_file("fwlog", 0400, m->dbg, m, &mcupm_fwlog_fops);
+	debugfs_create_file("eem", 0400, m->dbg, m, &mcupm_eem_dbg_fops);
 }
 
 static int mcupm_get_pmics(struct mcupm_cpufreq *m)
@@ -1214,6 +1239,9 @@ static int mcupm_cpufreq_probe(struct platform_device *pdev)
 	ret = mcupm_read_rails(m);
 	if (ret)
 		return dev_err_probe(m->dev, ret, "reading rail voltages\n");
+
+	/* compute and log only: reads fy_26g26g, writes neither it nor the CSRAM */
+	mcupm_eem_run(m->dev, eem, mode, fy_26g26g);
 
 	if (mode != 1 && mode != 2) {
 		dev_info(m->dev, "read-only mode; mediatek_cpufreq_mcupm.mode=1 to start DVFS\n");
