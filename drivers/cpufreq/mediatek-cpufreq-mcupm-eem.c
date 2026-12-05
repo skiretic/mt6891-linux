@@ -1,0 +1,867 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/*
+ * MT6893 CPU SVS/EEM (per-chip voltage calibration) for the MCUPM cpufreq
+ * driver: the INIT02 calculation, COMPUTE AND LOG ONLY (rp4pro image 28e,
+ * research/svs-eem.md "v1", image A).
+ *
+ * Stock (vendor 4.19 eem_v2/mt6893) runs four EEM detectors, one per DVFS
+ * domain (LL, L, B, CCI), in the SVS block at 0x11278c00 (the "svs" node of
+ * mt6893.dtsi, which stays disabled: mtk-svs never binds) and hands the result
+ * to MCUPM.  This file runs the same INIT02 per detector and frequency
+ * segment, interpolates the voltages per OPP of the FY_26G26G table the
+ * driver hands the firmware, applies the design's clamp, and LOGS nominal,
+ * raw and effective voltage per OPP (dmesg "eem:" lines and debugfs
+ * mtk-mcupm-cpufreq/eem).  It returns nothing to the driver: it has no
+ * pointer to the CSRAM and gets the nominal table as a const pointer to the
+ * driver's static const array, so the table the firmware gets is the nominal
+ * one whatever happens here.
+ *
+ * Register sequence and constants: the fork's mtk-svs.c MT6893 path
+ * (svs_mt6893_run_subbank, svs_mt6893_isr), which match the vendor's
+ * (mtk_eem.c eem_set_phase / handle_init02_isr, mtk_eem_config.h), except:
+ *  - four detectors on their own domains' frequencies (as the vendor), not
+ *    the fork's L+B merge on the L frequencies;
+ *  - LIMITVALS.VMIN = the vendor's 0x18 (550 mV), not the fork's 0x20, so the
+ *    raw result is the one stock sees; the 600 mV floor is applied after;
+ *  - completion is polled (INTST bit low, then the ISR's exact test:
+ *    INTSTS == F0_COMPLETE and SVSEN[2:0] == INIT02) instead of IRQ 0xa8;
+ *  - interpolation is the vendor's interpolate() (mtk_eem.c).
+ *
+ * Every check that fails leaves the domain (or all) at nominal and says why.
+ *
+ * Copyright (C) 2026 rp4pro bring-up
+ */
+
+#include <linux/bits.h>
+#include <linux/clk.h>
+#include <linux/delay.h>
+#include <linux/device.h>
+#include <linux/io.h>
+#include <linux/iopoll.h>
+#include <linux/kernel.h>
+#include <linux/ktime.h>
+#include <linux/minmax.h>
+#include <linux/of.h>
+#include <linux/of_address.h>
+#include <linux/of_platform.h>
+#include <linux/platform_device.h>
+#include <linux/seq_file.h>
+#include <linux/stdarg.h>
+#include <linux/string.h>
+#include <linux/thermal.h>
+#include <linux/unaligned.h>
+
+#include "mediatek-cpufreq-mcupm-eem.h"
+
+#define EEM_NR_DVFS		4	/* LL, L, B, CCI */
+#define EEM_NR_FREQ		16
+#define EEM_MAX_SEGS		3
+
+/* LK /chosen/atag,devinfo: word 0 = count, then the data words */
+#define DEVINFO_HDR_WORDS	1
+#define DEVINFO_SEG_IDX		30
+#define DEVINFO_EEM_START	50
+#define DEVINFO_EEM_WORDS	14	/* M_HW_RES0..13 */
+#define DEVINFO_MIN_WORDS	(DEVINFO_EEM_START + DEVINFO_EEM_WORDS)
+#define EEM_SEG_FY		0x10	/* FY_26G26G, cpu level 0 */
+
+/* SVS block (mt6893.dtsi svs@11278c00; fork svs_regs_v2) */
+#define SVS_PHYS		0x11278c00
+#define SVS_SIZE		0x400
+#define SVS_DESCHAR		0x00
+#define SVS_TEMPCHAR		0x04
+#define SVS_DETCHAR		0x08
+#define SVS_DCCONFIG		0x10
+#define SVS_AGECONFIG		0x14
+#define SVS_FREQPCT30		0x18
+#define SVS_FREQPCT74		0x1c
+#define SVS_LIMITVALS		0x20
+#define SVS_DETWINDOW		0x28
+#define SVS_CONFIG		0x2c
+#define SVS_RUNCONFIG		0x34
+#define SVS_SVSEN		0x38
+#define SVS_INIT2VALS		0x3c
+#define SVS_VOP30		0x48
+#define SVS_INTSTS		0x54
+#define SVS_INTEN		0x5c
+#define SVS_CHKSHIFT		0x64
+#define SVS_VDESIGN30		0x6c
+#define SVS_SMSTATE0		0x80
+#define SVS_SMSTATE1		0x84
+#define SVS_CTL0		0x88
+#define SVS_CORESEL		0x300
+#define SVS_INTST		0x308	/* per detector, bit low = pending */
+#define SVS_SPARE0		0x320	/* vendor EEMSPARE0: Picachu DRAM base */
+
+#define SVSEN_OFF		0x0
+#define SVSEN_INIT02		0x5	/* INIT01 | INIT02 bits, SEC_MOD_SEL 0 */
+#define INTSTS_F0_COMPLETE	BIT(0)
+#define INTSTS_CLEAN		0xffffffff
+#define INTEN_INIT0X		0x00005f01
+#define RUNCONFIG_DEFAULT	0x80000000	/* AGEM 0 */
+#define DET_WINDOW		0xa28
+#define DET_MAX			0xffff
+#define DTHI			0x01
+#define DTLO			0xfe
+#define VMAX_EEM		0x99
+#define VMIN_EEM		0x18	/* vendor VMIN_VAL, 550 mV */
+#define VCO			0x10
+#define DVTFIXED		0x6
+#define DCCONFIG		0x1
+#define AGECONFIG		0x555555
+#define CHKSHIFT		0x87
+#define INIT02_TIMEOUT_US	5000000
+
+/* voltage domains: EEM value e = 400 mV + e x 6.25 mV; PMIC step 6.25 mV from 0 */
+#define EEM_TO_STEPS(e)		((e) + 64)
+#define STEP_UV			6250
+#define GUARD_WARM		3	/* steps */
+#define GUARD_COLD		8	/* zone <= 18 C or not readable */
+#define COLD_MC			18000
+#define FLOOR_STEPS		96	/* 600 mV */
+#define MAX_DROP_STEPS		16	/* 100 mV */
+
+/* Picachu (vendor get_picachu_efuse): signature word at base + 0x60000 */
+#define PICACHU_BASE		0x5ff00000	/* rp4pro.dts no-map reservation */
+#define PICACHU_EFUSE_OFFS	0x60000
+#define PICACHU_SIG		0xa5
+
+struct eem_det_cfg {
+	const char *name;
+	u32 core_sel;
+	u32 int_st;
+	u32 ctl0;
+	u32 base_mhz;			/* FREQPCT reference */
+	u16 turn_mhz[EEM_MAX_SEGS + 1];
+	u8 fuse[EEM_MAX_SEGS];		/* M_HW_RES word per segment */
+	u8 nsegs;
+	bool copy14;			/* !SUPPORT_BL_ULV: OPP15 = OPP14 */
+	bool big;			/* zones cpu-big0..3, else cpu-little0..3 */
+};
+
+/* vendor eem_detectors[] with FT_PGM >= 2 (BL_MAX_FREQ_BASE_V2) */
+static const struct eem_det_cfg eem_cfg[EEM_NR_DVFS] = {
+	{ "LL",  0x0fff0100, BIT(0), 0xba98000f, 1000, { 2000, 1600, 0, 0 },
+	  { 1, 2, 0 }, 2, false, false },
+	{ "L",   0x0fff0101, BIT(1), 0x05400007, 2600, { 2800, 2600, 1740, 0 },
+	  { 3, 4, 5 }, 3, true, true },
+	{ "B",   0x0fff0102, BIT(2), 0x00010001, 2000, { 3000, 2600, 1820, 0 },
+	  { 7, 8, 9 }, 3, false, true },
+	{ "CCI", 0x0fff0103, BIT(3), 0xba98000f, 1000, { 1700, 1400, 1200, 0 },
+	  { 10, 11, 12 }, 3, false, false },
+};
+
+static const char * const eem_zone[2][4] = {
+	{ "cpu-little0-thermal", "cpu-little1-thermal", "cpu-little2-thermal",
+	  "cpu-little3-thermal" },
+	{ "cpu-big0-thermal", "cpu-big1-thermal", "cpu-big2-thermal",
+	  "cpu-big3-thermal" },
+};
+
+struct eem_seg_res {
+	bool used, ran;
+	u8 str, end;
+	u32 freqpct30, vdesign30, vop30, intsts, svsen;
+};
+
+struct eem_dom {
+	bool tried;			/* INIT02 started */
+	bool ok;			/* raw table complete and inside the clamp */
+	int temp_mc;			/* coldest of the domain's zones */
+	bool temp_ok;
+	u32 guard;			/* steps */
+	struct eem_seg_res seg[EEM_MAX_SEGS];
+	u16 mhz[EEM_NR_FREQ];
+	u8 pct[EEM_NR_FREQ];
+	u8 raw[EEM_NR_FREQ];		/* EEM units, 0 = none */
+	u16 nom[EEM_NR_FREQ];		/* PMIC steps */
+	u16 eff[EEM_NR_FREQ];		/* PMIC steps, = nom when !ok */
+	char why[120];			/* domain fallback reason */
+};
+
+#define EEM_NOTES	24
+static struct {
+	bool ran;
+	int eem, dvfs_mode;
+	bool devinfo_ok;
+	u32 count, res[DEVINFO_EEM_WORDS], segword;
+	bool hw_ok;			/* SVS block mapped, clocked, idle */
+	u32 coresel0, spare0;
+	char picachu[160];
+	char why[120];			/* global fallback reason */
+	s64 init02_us;
+	struct eem_dom d[EEM_NR_DVFS];
+	int nnotes;
+	char notes[EEM_NOTES][144];
+} E;
+
+static void __printf(3, 4) eem_note(struct device *dev, bool fallback,
+				    const char *fmt, ...)
+{
+	char buf[128];
+	va_list ap;
+
+	va_start(ap, fmt);
+	vsnprintf(buf, sizeof(buf), fmt, ap);
+	va_end(ap);
+	if (fallback)
+		dev_warn(dev, "eem: FALLBACK %s\n", buf);
+	else
+		dev_warn(dev, "eem: WARN %s\n", buf);
+	if (E.nnotes < EEM_NOTES)
+		snprintf(E.notes[E.nnotes++], sizeof(E.notes[0]), "%s %s",
+			 fallback ? "FALLBACK" : "WARN", buf);
+}
+
+/* global fallback: every domain nominal, hardware not (or no longer) used */
+static void __printf(2, 3) eem_fail_all(struct device *dev, const char *fmt, ...)
+{
+	va_list ap;
+
+	va_start(ap, fmt);
+	vsnprintf(E.why, sizeof(E.why), fmt, ap);
+	va_end(ap);
+	eem_note(dev, true, "all domains nominal: %s", E.why);
+}
+
+static void __printf(3, 4) eem_fail_dom(struct device *dev, int d,
+					const char *fmt, ...)
+{
+	struct eem_dom *dm = &E.d[d];
+	va_list ap;
+
+	va_start(ap, fmt);
+	vsnprintf(dm->why, sizeof(dm->why), fmt, ap);
+	va_end(ap);
+	dm->ok = false;
+	eem_note(dev, true, "%s nominal: %s", eem_cfg[d].name, dm->why);
+}
+
+/* ------------------------------------------------------------- eFuse words */
+
+static int eem_read_devinfo(struct device *dev)
+{
+	struct device_node *chosen;
+	const u8 *prop;
+	int len = 0, i;
+
+	chosen = of_find_node_by_path("/chosen");
+	if (!chosen) {
+		eem_fail_all(dev, "no /chosen node");
+		return -ENODEV;
+	}
+	if (of_property_read_bool(chosen, "chopin,devinfo-static")) {
+		of_node_put(chosen);
+		eem_fail_all(dev, "static /chosen/atag,devinfo (chopin,devinfo-static): no live LK eFuse words");
+		return -ENODEV;
+	}
+	prop = of_get_property(chosen, "atag,devinfo", &len);
+	if (!prop || len < (DEVINFO_HDR_WORDS + DEVINFO_MIN_WORDS) * 4) {
+		of_node_put(chosen);
+		eem_fail_all(dev, "/chosen/atag,devinfo missing or short (%d bytes)",
+			     prop ? len : -1);
+		return -ENODATA;
+	}
+	E.count = get_unaligned_le32(prop);
+	if (E.count < DEVINFO_MIN_WORDS) {
+		of_node_put(chosen);
+		eem_fail_all(dev, "atag,devinfo word count %u < %u", E.count,
+			     DEVINFO_MIN_WORDS);
+		return -EINVAL;
+	}
+	for (i = 0; i < DEVINFO_EEM_WORDS; i++)
+		E.res[i] = get_unaligned_le32(prop + 4 *
+				(DEVINFO_HDR_WORDS + DEVINFO_EEM_START + i));
+	E.segword = get_unaligned_le32(prop + 4 *
+				(DEVINFO_HDR_WORDS + DEVINFO_SEG_IDX));
+	of_node_put(chosen);
+	E.devinfo_ok = true;
+	return 0;
+}
+
+/* -------------------------------------------------------------- SVS block */
+
+static bool eem_lvts_mcu_bound(void)
+{
+	struct device_node *np;
+	struct platform_device *pdev;
+	bool bound;
+
+	np = of_find_compatible_node(NULL, NULL, "mediatek,mt6893-lvts-mcu");
+	if (!np)
+		return false;
+	pdev = of_find_device_by_node(np);
+	of_node_put(np);
+	if (!pdev)
+		return false;
+	bound = READ_ONCE(pdev->dev.driver) != NULL;
+	put_device(&pdev->dev);
+	return bound;
+}
+
+static void eem_picachu(struct device *dev, void __iomem *svs)
+{
+	void __iomem *p;
+	u32 w0, cnt, i, words[DEVINFO_EEM_WORDS];
+	bool same = true;
+
+	E.spare0 = readl(svs + SVS_SPARE0);
+	if (!E.spare0) {
+		snprintf(E.picachu, sizeof(E.picachu),
+			 "EEMSPARE0 = 0: no Picachu base, devinfo words used (as stock)");
+		return;
+	}
+	if (E.spare0 != PICACHU_BASE) {
+		snprintf(E.picachu, sizeof(E.picachu),
+			 "EEMSPARE0 = 0x%08x, not the reserved 0x%08x: not read",
+			 E.spare0, PICACHU_BASE);
+		eem_fail_all(dev, "Picachu base 0x%08x outside our reservation: state unknown",
+			     E.spare0);
+		return;
+	}
+	p = ioremap_wc(PICACHU_BASE + PICACHU_EFUSE_OFFS,
+		       4 * (1 + DEVINFO_EEM_WORDS));
+	if (!p) {
+		snprintf(E.picachu, sizeof(E.picachu), "cannot map 0x%08x",
+			 PICACHU_BASE + PICACHU_EFUSE_OFFS);
+		eem_fail_all(dev, "Picachu area not mapped: state unknown");
+		return;
+	}
+	w0 = readl(p);
+	if (((w0 >> 24) & 0xff) != PICACHU_SIG) {
+		snprintf(E.picachu, sizeof(E.picachu),
+			 "base 0x%08x, word 0x%08x: no Picachu signature, devinfo words used (as stock)",
+			 E.spare0, w0);
+		iounmap(p);
+		return;
+	}
+	cnt = min_t(u32, (w0 >> 8) & 0xff, DEVINFO_EEM_WORDS);
+	for (i = 0; i < cnt; i++)
+		words[i] = readl(p + 4 + 4 * i);
+	iounmap(p);
+	if (!cnt || !words[0]) {
+		snprintf(E.picachu, sizeof(E.picachu),
+			 "signature 0x%08x, %u words, first 0x%08x: stock ignores it (devinfo used)",
+			 w0, cnt, cnt ? words[0] : 0);
+		return;
+	}
+	for (i = 0; i < cnt; i++) {
+		if (words[i] != E.res[i])
+			same = false;
+		dev_info(dev, "eem: picachu RES%u 0x%08x devinfo 0x%08x%s\n", i,
+			 words[i], E.res[i], words[i] != E.res[i] ? " DIFFERS" : "");
+	}
+	snprintf(E.picachu, sizeof(E.picachu),
+		 "signature 0x%08x, %u words, %s devinfo", w0, cnt,
+		 same ? "equal to" : "DIFFERENT from");
+	if (!same)
+		eem_fail_all(dev, "Picachu words differ from devinfo (stock would use Picachu's)");
+}
+
+static void eem_temps(struct device *dev)
+{
+	int d, z;
+
+	for (d = 0; d < EEM_NR_DVFS; d++) {
+		struct eem_dom *dm = &E.d[d];
+
+		dm->temp_ok = true;
+		dm->temp_mc = INT_MAX;
+		for (z = 0; z < 4; z++) {
+			const char *name = eem_zone[eem_cfg[d].big][z];
+			struct thermal_zone_device *tz;
+			int t;
+
+			tz = thermal_zone_get_zone_by_name(name);
+			if (IS_ERR_OR_NULL(tz) || thermal_zone_get_temp(tz, &t)) {
+				dm->temp_ok = false;
+				continue;
+			}
+			dm->temp_mc = min(dm->temp_mc, t);
+		}
+		dm->guard = (!dm->temp_ok || dm->temp_mc <= COLD_MC) ?
+			    GUARD_COLD : GUARD_WARM;
+	}
+}
+
+/* vendor mtk_eem.c interpolate(): y = frequency %, x = voltage */
+static u32 eem_interp(u32 y1, u32 y0, u32 x1, u32 x0, u32 ym)
+{
+	u32 ratio;
+
+	if (x1 == x0)
+		return x1;
+	ratio = ((y1 - y0) * 100 + (x1 - x0 - 1)) / (x1 - x0);
+	if (!ratio)
+		return x1;
+	return x1 - (((y1 - ym) * 10000 + ratio - 1) / ratio) / 100;
+}
+
+/* vendor get_freq_table_cpu(): segment of each OPP, FREQPCT per OPP */
+static void eem_segments(int d)
+{
+	const struct eem_det_cfg *c = &eem_cfg[d];
+	struct eem_dom *dm = &E.d[d];
+	int i, s, last = 0;
+
+	for (i = 0; i < EEM_NR_FREQ; i++) {
+		u32 f = dm->mhz[i];
+
+		dm->pct[i] = (f * 100 + c->base_mhz - 1) / c->base_mhz;
+		for (s = 0; s < c->nsegs; s++) {
+			if (f > c->turn_mhz[s] ||
+			    (f > c->turn_mhz[s + 1] && f <= c->turn_mhz[s])) {
+				if (!dm->seg[s].used) {
+					dm->seg[s].used = true;
+					dm->seg[s].str = i;
+					if (s > 0 && dm->seg[s - 1].used)
+						dm->seg[s - 1].end = i - 1;
+				}
+				break;
+			}
+		}
+		if (s == c->nsegs) {	/* below the last turn point */
+			s = c->nsegs - 1;
+			if (!dm->seg[s].used) {
+				dm->seg[s].used = true;
+				dm->seg[s].str = i;
+			}
+		}
+		last = s;
+	}
+	dm->seg[last].end = EEM_NR_FREQ - 1;
+}
+
+/* one INIT02 run of detector @d, segment @s; 0, -ETIMEDOUT or -EIO */
+static int eem_init02_seg(struct device *dev, void __iomem *svs, int d, int s)
+{
+	const struct eem_det_cfg *c = &eem_cfg[d];
+	struct eem_dom *dm = &E.d[d];
+	struct eem_seg_res *r = &dm->seg[s];
+	u32 fw = E.res[c->fuse[s]], dc = E.res[13];
+	u32 mtdes = fw & 0xff, bdes = (fw >> 16) & 0xff, mdes = (fw >> 24) & 0xff;
+	u32 dcbdet = (dc >> 16) & 0xff, dcmdet = (dc >> 24) & 0xff;
+	u32 v, cs;
+	int ret;
+
+	r->freqpct30 = dm->pct[r->str] | (dm->pct[r->end] << 8);
+
+	writel(c->core_sel, svs + SVS_CORESEL);
+	cs = readl(svs + SVS_CORESEL);
+	if ((cs & 7) != (c->core_sel & 7)) {
+		dev_err(dev, "eem: %s seg%d CORESEL 0x%08x != 0x%08x\n",
+			c->name, s, cs, c->core_sel);
+		return -EIO;
+	}
+	writel((bdes << 8) | mdes, svs + SVS_DESCHAR);
+	writel((VCO << 16) | (mtdes << 8) | DVTFIXED, svs + SVS_TEMPCHAR);
+	writel((dcbdet << 8) | dcmdet, svs + SVS_DETCHAR);
+	writel(DCCONFIG, svs + SVS_DCCONFIG);
+	writel(AGECONFIG, svs + SVS_AGECONFIG);
+	writel(RUNCONFIG_DEFAULT, svs + SVS_RUNCONFIG);
+	writel(r->freqpct30, svs + SVS_FREQPCT30);
+	writel(0, svs + SVS_FREQPCT74);
+	writel((VMAX_EEM << 24) | (VMIN_EEM << 16) | (DTHI << 8) | DTLO,
+	       svs + SVS_LIMITVALS);
+	writel(DET_WINDOW, svs + SVS_DETWINDOW);
+	writel(DET_MAX, svs + SVS_CONFIG);
+	writel(CHKSHIFT, svs + SVS_CHKSHIFT);
+	writel(c->ctl0, svs + SVS_CTL0);
+	writel(INTSTS_CLEAN, svs + SVS_INTSTS);
+	writel(0, svs + SVS_INIT2VALS);
+	writel(INTEN_INIT0X, svs + SVS_INTEN);
+	writel(SVSEN_INIT02, svs + SVS_SVSEN);
+	r->ran = true;
+
+	ret = readl_poll_timeout(svs + SVS_INTST, v, !(v & c->int_st), 20,
+				 INIT02_TIMEOUT_US);
+	writel(c->core_sel, svs + SVS_CORESEL);
+	r->intsts = readl(svs + SVS_INTSTS);
+	r->svsen = readl(svs + SVS_SVSEN);
+	if (!ret && r->intsts == INTSTS_F0_COMPLETE &&
+	    (r->svsen & 7) == SVSEN_INIT02) {
+		r->vdesign30 = readl(svs + SVS_VDESIGN30);
+		r->vop30 = readl(svs + SVS_VOP30);
+	} else if (!ret) {
+		dev_err(dev, "eem: %s seg%d INIT02 error: INTSTS 0x%08x SVSEN 0x%08x SM0 0x%08x SM1 0x%08x\n",
+			c->name, s, r->intsts, r->svsen,
+			readl(svs + SVS_SMSTATE0), readl(svs + SVS_SMSTATE1));
+		ret = -EIO;
+	} else {
+		dev_err(dev, "eem: %s seg%d INIT02 timeout (INTST 0x%08x INTSTS 0x%08x SVSEN 0x%08x)\n",
+			c->name, s, v, r->intsts, r->svsen);
+	}
+	writel(SVSEN_OFF, svs + SVS_SVSEN);
+	writel(INTSTS_CLEAN, svs + SVS_INTSTS);
+	return ret;
+}
+
+/* all segments of detector @d, slowest first (vendor init2_phase order) */
+static int eem_init02_det(struct device *dev, void __iomem *svs, int d)
+{
+	const struct eem_det_cfg *c = &eem_cfg[d];
+	struct eem_dom *dm = &E.d[d];
+	int s, i, ret;
+
+	dm->tried = true;
+	for (s = c->nsegs - 1; s >= 0; s--) {
+		struct eem_seg_res *r = &dm->seg[s];
+		u32 v_hi, v_lo;
+
+		if (!r->used)
+			continue;
+		ret = eem_init02_seg(dev, svs, d, s);
+		if (ret) {
+			eem_fail_dom(dev, d, "seg%d INIT02 %s", s,
+				     ret == -ETIMEDOUT ? "timeout" : "error");
+			return ret;
+		}
+		v_hi = r->vdesign30 & 0xff;
+		v_lo = (r->vdesign30 >> 8) & 0xff;
+		if (!v_hi || !v_lo) {
+			eem_fail_dom(dev, d, "seg%d VDESIGN30 0x%08x has a zero voltage",
+				     s, r->vdesign30);
+			return -EINVAL;
+		}
+		if (v_hi < v_lo) {
+			eem_note(dev, false, "%s seg%d v_hi 0x%02x < v_lo 0x%02x: v_hi raised (fork)",
+				 c->name, s, v_hi, v_lo);
+			v_hi = v_lo;
+		}
+		if (v_hi <= VMIN_EEM || v_lo <= VMIN_EEM || v_hi >= VMAX_EEM)
+			eem_note(dev, false, "%s seg%d VDESIGN30 0x%08x at a LIMITVALS bound",
+				 c->name, s, r->vdesign30);
+		dm->raw[r->str] = v_hi;
+		dm->raw[r->end] = v_lo;
+		for (i = r->str + 1; i < r->end; i++)
+			dm->raw[i] = eem_interp(dm->pct[r->str], dm->pct[r->end],
+						v_hi, v_lo, dm->pct[i]);
+		usleep_range(200, 250);
+	}
+	if (c->copy14)
+		dm->raw[15] = dm->raw[14];
+	for (i = 0; i < EEM_NR_FREQ; i++) {
+		if (!dm->raw[i]) {
+			eem_fail_dom(dev, d, "OPP%d has no INIT02 voltage", i);
+			return -EINVAL;
+		}
+	}
+	dm->ok = true;
+	return 0;
+}
+
+/*
+ * v1 clamp (svs-eem.md s3.1.2 / s3.2), PMIC steps: cand = raw + guard; a cand
+ * more than MAX_DROP under nominal is a wrong decode -> domain nominal;
+ * otherwise eff = min(nominal, max(cand, 600 mV)), then non-rising toward
+ * the faster OPPs.
+ */
+static void eem_clamp(struct device *dev, int d)
+{
+	struct eem_dom *dm = &E.d[d];
+	int i;
+
+	for (i = 0; i < EEM_NR_FREQ; i++)
+		dm->eff[i] = dm->nom[i];
+	if (!dm->ok)
+		return;
+	for (i = 0; i < EEM_NR_FREQ; i++) {
+		u32 cand = EEM_TO_STEPS(dm->raw[i]) + dm->guard;
+
+		if (cand + MAX_DROP_STEPS < dm->nom[i]) {
+			eem_fail_dom(dev, d, "OPP%d raw+guard %u uV is more than %u uV under nominal %u uV",
+				     i, cand * STEP_UV, MAX_DROP_STEPS * STEP_UV,
+				     dm->nom[i] * STEP_UV);
+			return;
+		}
+	}
+	for (i = 0; i < EEM_NR_FREQ; i++) {
+		u32 cand = EEM_TO_STEPS(dm->raw[i]) + dm->guard;
+
+		dm->eff[i] = min_t(u32, dm->nom[i], max_t(u32, cand, FLOOR_STEPS));
+	}
+	for (i = EEM_NR_FREQ - 1; i > 0; i--)
+		if (dm->eff[i] > dm->eff[i - 1])
+			dm->eff[i - 1] = dm->eff[i];
+	for (i = 0; i < EEM_NR_FREQ; i++) {
+		if (dm->eff[i] > dm->nom[i] || dm->eff[i] < FLOOR_STEPS ||
+		    dm->eff[i] + MAX_DROP_STEPS < dm->nom[i] ||
+		    (i && dm->eff[i] > dm->eff[i - 1])) {
+			eem_fail_dom(dev, d, "OPP%d effective %u steps fails the final check",
+				     i, dm->eff[i]);
+			for (i = 0; i < EEM_NR_FREQ; i++)
+				dm->eff[i] = dm->nom[i];
+			return;
+		}
+	}
+}
+
+static void eem_hw(struct device *dev)
+{
+	struct device_node *np;
+	struct resource res;
+	void __iomem *svs;
+	u32 inten0[EEM_NR_DVFS];
+	struct clk *clk;
+	ktime_t t0;
+	int d, ret;
+
+	np = of_find_compatible_node(NULL, NULL, "mediatek,mt6893-svs");
+	if (!np) {
+		eem_fail_all(dev, "no mediatek,mt6893-svs node");
+		return;
+	}
+	if (of_device_is_available(np)) {
+		of_node_put(np);
+		eem_fail_all(dev, "svs node is enabled: the block belongs to mtk-svs");
+		return;
+	}
+	if (of_address_to_resource(np, 0, &res) || res.start != SVS_PHYS ||
+	    resource_size(&res) != SVS_SIZE) {
+		of_node_put(np);
+		eem_fail_all(dev, "svs node reg is not 0x%08x/0x%x", SVS_PHYS, SVS_SIZE);
+		return;
+	}
+	if (!eem_lvts_mcu_bound()) {
+		of_node_put(np);
+		eem_fail_all(dev, "lvts-mcu (thermal controller of the SVS block) not bound");
+		return;
+	}
+	clk = of_clk_get_by_name(np, "main");
+	of_node_put(np);
+	if (IS_ERR(clk)) {
+		eem_fail_all(dev, "svs clock 'main' (infra_ao_therm): %ld", PTR_ERR(clk));
+		return;
+	}
+	ret = clk_prepare_enable(clk);
+	if (ret) {
+		clk_put(clk);
+		eem_fail_all(dev, "svs clock enable: %d", ret);
+		return;
+	}
+	svs = ioremap(SVS_PHYS, SVS_SIZE);
+	if (!svs) {
+		eem_fail_all(dev, "cannot map the SVS block");
+		goto out_clk;
+	}
+
+	/* the block must be idle: no detector enabled by anyone before us */
+	E.coresel0 = readl(svs + SVS_CORESEL);
+	for (d = 0; d < EEM_NR_DVFS; d++) {
+		u32 en;
+
+		writel(eem_cfg[d].core_sel, svs + SVS_CORESEL);
+		en = readl(svs + SVS_SVSEN);
+		inten0[d] = readl(svs + SVS_INTEN);
+		dev_info(dev, "eem: %s before: SVSEN 0x%08x INTEN 0x%08x INTSTS 0x%08x\n",
+			 eem_cfg[d].name, en, inten0[d], readl(svs + SVS_INTSTS));
+		if (en & 7) {
+			writel(E.coresel0, svs + SVS_CORESEL);
+			eem_fail_all(dev, "SVS detector %s already enabled (SVSEN 0x%08x)",
+				     eem_cfg[d].name, en);
+			goto out_unmap;
+		}
+	}
+	writel(E.coresel0, svs + SVS_CORESEL);
+	E.hw_ok = true;
+
+	eem_picachu(dev, svs);
+	if (E.why[0])
+		goto out_restore;
+
+	t0 = ktime_get();
+	for (d = 0; d < EEM_NR_DVFS; d++) {
+		ret = eem_init02_det(dev, svs, d);
+		if (ret == -ETIMEDOUT) {
+			/* bound the boot delay: one 5 s timeout, not four */
+			int t = d;
+
+			while (++d < EEM_NR_DVFS)
+				eem_fail_dom(dev, d, "skipped after the INIT02 timeout of %s",
+					     eem_cfg[t].name);
+			break;
+		}
+	}
+	E.init02_us = ktime_us_delta(ktime_get(), t0);
+
+out_restore:
+	/* back to disabled: every detector off, its INTEN as found, status clear */
+	for (d = 0; d < EEM_NR_DVFS; d++) {
+		writel(eem_cfg[d].core_sel, svs + SVS_CORESEL);
+		writel(SVSEN_OFF, svs + SVS_SVSEN);
+		writel(inten0[d], svs + SVS_INTEN);
+		writel(INTSTS_CLEAN, svs + SVS_INTSTS);
+	}
+	writel(E.coresel0, svs + SVS_CORESEL);
+out_unmap:
+	iounmap(svs);
+out_clk:
+	clk_disable_unprepare(clk);
+	clk_put(clk);
+}
+
+/* ----------------------------------------------------------------- report */
+
+static void __printf(3, 4) eem_out(struct seq_file *s, struct device *dev,
+				   const char *fmt, ...)
+{
+	char buf[256];
+	va_list ap;
+
+	va_start(ap, fmt);
+	vsnprintf(buf, sizeof(buf), fmt, ap);
+	va_end(ap);
+	if (s)
+		seq_printf(s, "%s\n", buf);
+	else
+		dev_info(dev, "eem: %s\n", buf);
+}
+
+static void eem_report(struct seq_file *s, struct device *dev, bool notes)
+{
+	int d, i, sg;
+
+	eem_out(s, dev, "mode eem=%d (%s), cpufreq mode=%d", E.eem,
+		E.eem == 0 ? "nominal, SVS not run" :
+		E.eem == 1 ? "compute and log" :
+			     "apply requested, not built in 28e: compute and log",
+		E.dvfs_mode);
+	if (!E.eem)
+		return;
+	if (E.devinfo_ok) {
+		eem_out(s, dev, "devinfo count %u seg word 0x%08x RES0-6 %08x %08x %08x %08x %08x %08x %08x",
+			E.count, E.segword, E.res[0], E.res[1], E.res[2],
+			E.res[3], E.res[4], E.res[5], E.res[6]);
+		eem_out(s, dev, "devinfo RES7-13 %08x %08x %08x %08x %08x %08x %08x",
+			E.res[7], E.res[8], E.res[9], E.res[10], E.res[11],
+			E.res[12], E.res[13]);
+		eem_out(s, dev, "efuse FT_PGM=%u FT_BIN=%u seg=0x%02x",
+			E.res[0] & 0xff, (E.res[0] >> 8) & 0xf, E.segword & 0xff);
+	}
+	if (E.hw_ok)
+		eem_out(s, dev, "svs CORESEL at start 0x%08x; picachu: %s",
+			E.coresel0, E.picachu);
+	if (notes)
+		for (i = 0; i < E.nnotes; i++)
+			eem_out(s, dev, "%s", E.notes[i]);
+	if (E.why[0])
+		eem_out(s, dev, "ALL DOMAINS NOMINAL: %s", E.why);
+	if (E.hw_ok && !E.why[0])
+		eem_out(s, dev, "INIT02 of all detectors took %lld us", E.init02_us);
+
+	for (d = 0; d < EEM_NR_DVFS; d++) {
+		const struct eem_det_cfg *c = &eem_cfg[d];
+		struct eem_dom *dm = &E.d[d];
+
+		eem_out(s, dev, "%s: INIT02 %s; coldest %s zone %d mC%s, guard +%u steps (%u uV); %s",
+			c->name, !dm->tried ? "not run" : dm->ok ? "ok" : "failed",
+			c->big ? "cpu-big0..3" : "cpu-little0..3",
+			dm->temp_ok ? dm->temp_mc : 0,
+			dm->temp_ok ? "" : " (a zone unreadable)", dm->guard,
+			dm->guard * STEP_UV,
+			dm->ok ? "effective = calibrated" : "effective = NOMINAL");
+		if (dm->why[0])
+			eem_out(s, dev, "%s nominal because: %s", c->name, dm->why);
+		for (sg = EEM_MAX_SEGS - 1; sg >= 0; sg--) {
+			struct eem_seg_res *r = &dm->seg[sg];
+
+			if (!r->used)
+				continue;
+			eem_out(s, dev, "%s seg%d fuse RES%u OPP%u..%u (%u..%u MHz) FREQPCT30 0x%04x %s VDESIGN30 0x%08x VOP30 0x%08x INTSTS 0x%08x SVSEN 0x%08x v_hi %u uV v_lo %u uV",
+				c->name, sg, c->fuse[sg], r->str, r->end,
+				dm->mhz[r->str], dm->mhz[r->end], r->freqpct30,
+				r->ran ? "ran" : "not run", r->vdesign30,
+				r->vop30, r->intsts, r->svsen,
+				(r->vdesign30 & 0xff) ? 400000 + (r->vdesign30 & 0xff) * STEP_UV : 0,
+				((r->vdesign30 >> 8) & 0xff) ? 400000 + ((r->vdesign30 >> 8) & 0xff) * STEP_UV : 0);
+		}
+		for (i = 0; i < EEM_NR_FREQ; i++) {
+			u32 raw_uv = dm->raw[i] ? EEM_TO_STEPS(dm->raw[i]) * STEP_UV : 0;
+
+			eem_out(s, dev, "%s OPP%02d %4u MHz pct %3u: nominal %7u uV raw 0x%02x %7u uV +guard %7u uV -> effective %7u uV (%+d uV)",
+				c->name, i, dm->mhz[i], dm->pct[i],
+				dm->nom[i] * STEP_UV, dm->raw[i], raw_uv,
+				raw_uv ? raw_uv + dm->guard * STEP_UV : 0,
+				dm->eff[i] * STEP_UV,
+				((int)dm->eff[i] - (int)dm->nom[i]) * STEP_UV);
+		}
+	}
+	eem_out(s, dev, "result NOT applied (eem=%d, 28e computes and logs only): MCUPM gets the nominal FY_26G26G table",
+		E.eem);
+}
+
+void mcupm_eem_show(struct seq_file *s)
+{
+	if (!E.ran) {
+		seq_puts(s, "eem: not run yet\n");
+		return;
+	}
+	eem_report(s, NULL, true);
+}
+
+void mcupm_eem_run(struct device *dev, int eem, int dvfs_mode,
+		   const u16 (*nominal)[4])
+{
+	u32 seg;
+	int d, i;
+
+	memset(&E, 0, sizeof(E));
+	E.eem = eem;
+	E.dvfs_mode = dvfs_mode;
+	for (d = 0; d < EEM_NR_DVFS; d++) {
+		for (i = 0; i < EEM_NR_FREQ; i++) {
+			const u16 *row = nominal[d * EEM_NR_FREQ + i];
+
+			E.d[d].mhz[i] = row[0];
+			E.d[d].nom[i] = row[1];
+			E.d[d].eff[i] = row[1];
+		}
+	}
+	if (eem != 1 && eem != 2) {
+		E.eem = 0;
+		E.ran = true;
+		eem_report(NULL, dev, false);
+		return;
+	}
+	if (eem == 2)
+		eem_note(dev, false, "eem=2 (apply) is not built into this image: compute and log only");
+
+	if (eem_read_devinfo(dev))
+		goto report;
+
+	/* separate segment guard for the DVFS start (mode=1): only a warning in 28e */
+	seg = E.segword & 0xff;
+	if (seg != EEM_SEG_FY)
+		eem_note(dev, false, "segment guard: devinfo segment 0x%02x != 0x%02x: FY_26G26G is not this chip's table (cpufreq mode=%d continues; 28e only warns)",
+			 seg, EEM_SEG_FY, dvfs_mode);
+	else
+		dev_info(dev, "eem: segment guard: devinfo segment 0x%02x = FY_26G26G (cpu level 0)\n",
+			 seg);
+
+	if (!E.res[1]) {
+		eem_fail_all(dev, "RES1 = 0 (uncalibrated eFuse)");
+		goto report;
+	}
+	if ((E.res[0] & 0xff) < 2) {
+		eem_fail_all(dev, "FT_PGM %u < 2", E.res[0] & 0xff);
+		goto report;
+	}
+	if (seg != EEM_SEG_FY) {
+		eem_fail_all(dev, "segment 0x%02x != 0x%02x: constants only known for FY_26G26G",
+			     seg, EEM_SEG_FY);
+		goto report;
+	}
+
+	for (d = 0; d < EEM_NR_DVFS; d++)
+		eem_segments(d);
+	eem_temps(dev);
+	eem_hw(dev);
+	for (d = 0; d < EEM_NR_DVFS; d++) {
+		if (E.why[0])
+			E.d[d].ok = false;
+		eem_clamp(dev, d);
+	}
+report:
+	E.ran = true;
+	eem_report(NULL, dev, false);
+}
