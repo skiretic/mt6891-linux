@@ -11,6 +11,7 @@
 #include <linux/irq.h>
 #include <linux/kernel.h>
 #include <linux/mfd/syscon.h>
+#include <linux/moduleparam.h>
 #include <linux/of.h>
 #include <linux/of_platform.h>
 #include <linux/regmap.h>
@@ -359,6 +360,75 @@ static void ssusb_host_cleanup(struct ssusb_mtk *ssusb)
 		ssusb_set_vbus(&ssusb->otg_switch, 0);
 
 	ssusb_host_disable(ssusb);
+}
+
+/*
+ * rp4pro: the xHCI host does not outlive a host session.
+ *
+ * Mainline registers the xHCI platform device once at probe and keeps it
+ * while the role switch moves port0 between host and device.  When a device
+ * is unplugged from the Type-C port, the hub driver (disconnect on the bus)
+ * and TCPM (CC open -> role none) react within the same 2 ms.  The role
+ * work then took port0 away from the xHC (ssusb_port0_switch(): U2 port
+ * PDN/DIS, HOST_SEL cleared; IDDIG and the PHY forced to device) while the
+ * hub driver was still tearing the device down.  The Configure Endpoint
+ * command of that teardown never completed, the abort did not stop the
+ * command ring either, and xhci declared the controller dead for the rest of
+ * the boot: role host, VBUS on, port connected, nothing enumerates.
+ *
+ * The vendor kernel of this SoC ("mediatek,clk-mgr") unregisters the xHCI
+ * platform device before it switches port0 to device and registers it again
+ * for every host session.  Do the same.  usb_remove_hcd() disconnects
+ * whatever is still on the bus and halts the controller while port0 still
+ * belongs to it, so no command can be pending when the port goes away, and
+ * every host session starts with a freshly reset controller: one that died
+ * anyway is back on the next attach.
+ *
+ * The host registered at probe is left alone until the first host session
+ * ends (see ssusb_otg_switch_init()), so boot and the first attach are
+ * unchanged.
+ *
+ * host_unregister=0 is the old behavior (registered once, kept forever) for
+ * an A/B on the device.
+ */
+static bool host_unregister = true;
+module_param(host_unregister, bool, 0644);
+MODULE_PARM_DESC(host_unregister, "rp4pro: unregister the xHCI host before port0 leaves the host role");
+
+/* port0 is in host mode and its clocks are stable: (re)create the xHCI host */
+int ssusb_host_register(struct ssusb_mtk *ssusb)
+{
+	struct device *dev = ssusb->dev;
+	int ret;
+
+	if (of_node_check_flag(dev->of_node, OF_POPULATED_BUS))
+		return 0;
+
+	ret = of_platform_populate(dev->of_node, NULL, NULL, dev);
+	if (ret) {
+		dev_err(dev, "xHCI host register failed: %d\n", ret);
+		return ret;
+	}
+
+	dev_info(dev, "xHCI host registered\n");
+
+	return 0;
+}
+
+/*
+ * Call it while port0 is still in host mode: the xHC has to complete the
+ * commands of the device teardown.
+ */
+void ssusb_host_unregister(struct ssusb_mtk *ssusb)
+{
+	struct device *dev = ssusb->dev;
+
+	if (!host_unregister ||
+	    !of_node_check_flag(dev->of_node, OF_POPULATED_BUS))
+		return;
+
+	of_platform_depopulate(dev);
+	dev_info(dev, "xHCI host unregistered\n");
 }
 
 /*

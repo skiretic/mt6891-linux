@@ -175,8 +175,12 @@ static void ssusb_mode_sw_work(struct work_struct *work)
 			desired_role = USB_ROLE_DEVICE;
 	}
 
-	if (current_role == desired_role)
+	if (current_role == desired_role) {
+		/* rp4pro: host was asked for: no longer just the probe default */
+		if (desired_role == USB_ROLE_HOST)
+			otg_sx->host_session = true;
 		return;
+	}
 
 	dev_info(ssusb->dev, "set role : %s (phy_host_mode %d)\n",
 		 usb_role_string(desired_role), phy_host_mode);
@@ -194,8 +198,19 @@ static void ssusb_mode_sw_work(struct work_struct *work)
 		switch_port_to_host(ssusb);
 		ssusb_set_vbus(otg_sx, 1);
 		ssusb->is_host = true;
+		/* rp4pro: port0 is host and clocked, now the xHCI may run */
+		otg_sx->host_session = true;
+		ssusb_host_register(ssusb);
 		break;
 	case USB_ROLE_DEVICE:
+		/*
+		 * rp4pro: first of all, while port0 is still in host mode:
+		 * the xHCI goes away with every device it had (see
+		 * mtu3_host.c).  Nothing below may run under an xHCI that
+		 * has had a device.
+		 */
+		if (otg_sx->host_session)
+			ssusb_host_unregister(ssusb);
 		ssusb_set_force_mode(ssusb, MTU3_DR_FORCE_DEVICE);
 		ssusb->is_host = false;
 		ssusb_set_vbus(otg_sx, 0);
@@ -352,6 +367,17 @@ int ssusb_otg_switch_init(struct ssusb_mtk *ssusb)
 	int ret = 0;
 
 	INIT_WORK(&otg_sx->dr_work, ssusb_mode_sw_work);
+
+	/*
+	 * rp4pro: a role switch that rests in the device role leaves the
+	 * probe-time host state at once, before any device can have been on
+	 * the bus: that switch keeps the xHCI host registered at probe, as
+	 * it always did.  Every later switch away from host, and the first
+	 * one on any other setup, ends a host session.
+	 */
+	otg_sx->host_session = !(otg_sx->role_sw_used &&
+		usb_get_role_switch_default_mode(ssusb->dev) ==
+			USB_DR_MODE_PERIPHERAL);
 
 	if (otg_sx->manual_drd_enabled)
 		ssusb_dr_debugfs_init(ssusb);

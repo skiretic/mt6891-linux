@@ -213,6 +213,9 @@ struct mtu3_gpd_ring {
 * @is_u3_drd: whether port0 supports usb3.0 dual-role device or not
 * @manual_drd_enabled: it's true when supports dual-role device by debugfs
 *		to switch host/device modes depending on user input.
+* @phy_host_set: rp4pro: the port0 PHY was put in host mode by the role work
+* @host_session: rp4pro: port0 has been in the host role for more than the
+*		probe default, so the xHCI host may have had devices
 */
 struct otg_switch_mtk {
 	struct regulator *vbus;
@@ -226,6 +229,7 @@ struct otg_switch_mtk {
 	bool is_u3_drd;
 	bool manual_drd_enabled;
 	bool phy_host_set;
+	bool host_session;
 };
 
 /**
