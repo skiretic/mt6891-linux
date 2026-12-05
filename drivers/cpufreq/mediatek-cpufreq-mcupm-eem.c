@@ -3,7 +3,8 @@
  * MT6893 CPU SVS/EEM (per-chip voltage calibration) for the MCUPM cpufreq
  * driver: the INIT02 calculation (rp4pro image 28e: compute and log;
  * image 28a: with eem=2 the driver may also apply it, research/svs-eem.md
- * "v1", images A and B).
+ * "v1", images A and B; image 31: the owner's vendor-like apply rules of
+ * 2026-12-05, see "Apply rules" below).
  *
  * Stock (vendor 4.19 eem_v2/mt6893) runs four EEM detectors, one per DVFS
  * domain (LL, L, B, CCI), in the SVS block at 0x11278c00 (the "svs" node of
@@ -31,6 +32,19 @@
  *  - interpolation is the vendor's interpolate() (mtk_eem.c).
  *
  * Every check that fails leaves the domain (or all) at nominal and says why.
+ *
+ * Apply rules (image 31, owner decision 2026-12-05; research/svs-eem.md
+ * "Image 31 notes"): stock applies exactly these raw INIT02 codes with no
+ * guard at normal temperature and +3 steps when hot (FINDINGS P46), so
+ * effective = raw + guard with guard = +3 steps always (= stock's hot case)
+ * and +8 when the coldest zone is <= 18 C or a zone is unreadable; floor
+ * 600 mV (vendor 550), never above nominal, non-rising, all four domains or
+ * none.  The 28e/28a "no more than 100 mV under nominal" rule is gone: it was
+ * ours, not the vendor's, and refused this unit's real values (106-181 mV
+ * under).  In its place a wide sanity bound (MAX_DROP_STEPS, 200 mV) that
+ * only catches nonsense (a wrong decode, a dead detector).  The "VDESIGN30 at
+ * a LIMITVALS bound" line is now INFO (VDESIGN30 is not bounded by LIMITVALS,
+ * svs-eem.md "Image 28a notes") and no longer blocks the apply.
  *
  * Copyright (C) 2026 rp4pro bring-up
  */
@@ -122,7 +136,7 @@
 #define GUARD_COLD		8	/* zone <= 18 C or not readable */
 #define COLD_MC			18000
 #define FLOOR_STEPS		96	/* 600 mV */
-#define MAX_DROP_STEPS		16	/* 100 mV */
+#define MAX_DROP_STEPS		32	/* 200 mV: nonsense bound only (image 31) */
 
 /* Picachu (vendor get_picachu_efuse): signature word at base + 0x60000 */
 #define PICACHU_BASE		0x5ff00000	/* rp4pro.dts no-map reservation */
@@ -183,6 +197,7 @@ struct eem_dom {
 };
 
 #define EEM_NOTES	24
+#define EEM_INFOS	8
 static struct {
 	bool ran;
 	int eem, dvfs_mode;
@@ -194,8 +209,10 @@ static struct {
 	char why[120];			/* global fallback reason */
 	s64 init02_us;
 	struct eem_dom d[EEM_NR_DVFS];
-	int nnotes;
+	int nnotes;			/* FALLBACK / WARN lines: block the apply */
 	char notes[EEM_NOTES][144];
+	int ninfo;			/* INFO lines: logged, never block */
+	char info[EEM_INFOS][144];
 } E;
 
 static void __printf(3, 4) eem_note(struct device *dev, bool fallback,
@@ -214,6 +231,20 @@ static void __printf(3, 4) eem_note(struct device *dev, bool fallback,
 	if (E.nnotes < EEM_NOTES)
 		snprintf(E.notes[E.nnotes++], sizeof(E.notes[0]), "%s %s",
 			 fallback ? "FALLBACK" : "WARN", buf);
+}
+
+/* informational line (image 31): logged and kept for debugfs, never blocks the apply */
+static void __printf(2, 3) eem_info(struct device *dev, const char *fmt, ...)
+{
+	char buf[128];
+	va_list ap;
+
+	va_start(ap, fmt);
+	vsnprintf(buf, sizeof(buf), fmt, ap);
+	va_end(ap);
+	dev_info(dev, "eem: INFO %s\n", buf);
+	if (E.ninfo < EEM_INFOS)
+		snprintf(E.info[E.ninfo++], sizeof(E.info[0]), "INFO %s", buf);
 }
 
 /* global fallback: every domain nominal, hardware not (or no longer) used */
@@ -531,8 +562,9 @@ static int eem_init02_det(struct device *dev, void __iomem *svs, int d)
 				 c->name, s, v_hi, v_lo);
 			v_hi = v_lo;
 		}
+		/* informational only: VDESIGN30 is not bounded by LIMITVALS */
 		if (v_hi <= VMIN_EEM || v_lo <= VMIN_EEM || v_hi >= VMAX_EEM)
-			eem_note(dev, false, "%s seg%d VDESIGN30 0x%08x at a LIMITVALS bound",
+			eem_info(dev, "%s seg%d VDESIGN30 0x%08x byte at/past LIMITVALS VMIN/VMAX (not a bound, no effect on apply)",
 				 c->name, s, r->vdesign30);
 		dm->raw[r->str] = v_hi;
 		dm->raw[r->end] = v_lo;
@@ -555,9 +587,9 @@ static int eem_init02_det(struct device *dev, void __iomem *svs, int d)
 
 /*
  * v1 clamp (svs-eem.md s3.1.2 / s3.2), PMIC steps: cand = raw + guard; a cand
- * more than MAX_DROP under nominal is a wrong decode -> domain nominal;
- * otherwise eff = min(nominal, max(cand, 600 mV)), then non-rising toward
- * the faster OPPs.
+ * more than MAX_DROP (200 mV since image 31: nonsense only) under nominal is
+ * a wrong decode -> domain nominal; otherwise eff = min(nominal, max(cand,
+ * 600 mV)), then non-rising toward the faster OPPs.
  */
 static void eem_clamp(struct device *dev, int d)
 {
@@ -703,14 +735,15 @@ out_clk:
 	clk_put(clk);
 }
 
-/* ------------------------------------------------------------ apply (28a) */
+/* ------------------------------------------------------------ apply (28a, 31) */
 
 /*
  * Why the computed result must NOT be applied; NULL = every check passes.
  * All or nothing (28a): one FALLBACK or WARN line anywhere, one domain not
  * calibrated or one OPP outside the clamp rules = the nominal table for all
- * four domains.  The rules are the ones eem_clamp() applies, checked again
- * on the final numbers: guard >= GUARD_WARM steps, nominal - MAX_DROP <=
+ * four domains.  INFO lines (image 31: the LIMITVALS line) do not count.
+ * The rules are the ones eem_clamp() applies, checked again on the final
+ * numbers: guard >= GUARD_WARM steps, nominal - MAX_DROP (200 mV) <=
  * effective <= nominal, effective >= 600 mV, effective >= min(nominal,
  * raw + guard), non-rising toward the faster OPPs.
  */
@@ -744,7 +777,7 @@ static const char *eem_apply_refusal(void)
 			if (dm->eff[i] > dm->nom[i])
 				return "an effective voltage above nominal";
 			if (dm->eff[i] + MAX_DROP_STEPS < dm->nom[i])
-				return "an effective voltage more than 100 mV under nominal";
+				return "an effective voltage more than 200 mV under nominal";
 			if (dm->eff[i] < FLOOR_STEPS)
 				return "an effective voltage under 600 mV";
 			if (dm->eff[i] < min_t(u32, dm->nom[i], cand))
@@ -813,9 +846,12 @@ static void eem_report(struct seq_file *s, struct device *dev, bool notes)
 	if (E.hw_ok)
 		eem_out(s, dev, "svs CORESEL at start 0x%08x; picachu: %s",
 			E.coresel0, E.picachu);
-	if (notes)
+	if (notes) {
 		for (i = 0; i < E.nnotes; i++)
 			eem_out(s, dev, "%s", E.notes[i]);
+		for (i = 0; i < E.ninfo; i++)
+			eem_out(s, dev, "%s", E.info[i]);
+	}
 	if (E.why[0])
 		eem_out(s, dev, "ALL DOMAINS NOMINAL: %s", E.why);
 	if (E.hw_ok && !E.why[0])

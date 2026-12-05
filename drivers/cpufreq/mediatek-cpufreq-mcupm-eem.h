@@ -1,7 +1,8 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
 /*
  * MT6893 SVS/EEM INIT02 for the MCUPM cpufreq driver (rp4pro image 28e:
- * compute and log; image 28a: eem=2 may apply).  research/svs-eem.md.
+ * compute and log; image 28a: eem=2 may apply; image 31: the vendor-like
+ * apply rules, 200 mV sanity bound).  research/svs-eem.md.
  */
 #ifndef __MEDIATEK_CPUFREQ_MCUPM_EEM_H
 #define __MEDIATEK_CPUFREQ_MCUPM_EEM_H
@@ -24,9 +25,9 @@ void mcupm_eem_run(struct device *dev, int eem, int dvfs_mode,
 /*
  * 28a, after mcupm_eem_run(): NULL and @eff (64 vproc steps, domain-major,
  * OPP index = row) filled only if eem was 2 and every check passed (no
- * FALLBACK or WARN line, all four domains calibrated, every OPP inside the
- * clamp rules, at least one OPP under nominal); otherwise the reason, @eff
- * untouched.
+ * FALLBACK or WARN line - INFO lines do not count -, all four domains
+ * calibrated, every OPP inside the clamp rules, at least one OPP under
+ * nominal); otherwise the reason, @eff untouched.
  */
 const char *mcupm_eem_effective(u16 *eff);
 /* the same report as the boot log (debugfs mtk-mcupm-cpufreq/eem) */
