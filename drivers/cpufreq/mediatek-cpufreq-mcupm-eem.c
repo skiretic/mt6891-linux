@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
  * MT6893 CPU SVS/EEM (per-chip voltage calibration) for the MCUPM cpufreq
- * driver: the INIT02 calculation, COMPUTE AND LOG ONLY (rp4pro image 28e,
- * research/svs-eem.md "v1", image A).
+ * driver: the INIT02 calculation (rp4pro image 28e: compute and log;
+ * image 28a: with eem=2 the driver may also apply it, research/svs-eem.md
+ * "v1", images A and B).
  *
  * Stock (vendor 4.19 eem_v2/mt6893) runs four EEM detectors, one per DVFS
  * domain (LL, L, B, CCI), in the SVS block at 0x11278c00 (the "svs" node of
@@ -11,10 +12,12 @@
  * segment, interpolates the voltages per OPP of the FY_26G26G table the
  * driver hands the firmware, applies the design's clamp, and LOGS nominal,
  * raw and effective voltage per OPP (dmesg "eem:" lines and debugfs
- * mtk-mcupm-cpufreq/eem).  It returns nothing to the driver: it has no
- * pointer to the CSRAM and gets the nominal table as a const pointer to the
- * driver's static const array, so the table the firmware gets is the nominal
- * one whatever happens here.
+ * mtk-mcupm-cpufreq/eem).  It has no pointer to the CSRAM and gets the
+ * nominal table as a const pointer to the driver's static const array.  The
+ * only way out is mcupm_eem_effective() (28a): with eem=2 it copies the
+ * effective table into a buffer of the driver's, and only when every check
+ * of eem_apply_refusal() passes; the driver checks that copy again against
+ * its own nominal table before it hands it to the firmware.
  *
  * Register sequence and constants: the fork's mtk-svs.c MT6893 path
  * (svs_mt6893_run_subbank, svs_mt6893_isr), which match the vendor's
@@ -700,6 +703,75 @@ out_clk:
 	clk_put(clk);
 }
 
+/* ------------------------------------------------------------ apply (28a) */
+
+/*
+ * Why the computed result must NOT be applied; NULL = every check passes.
+ * All or nothing (28a): one FALLBACK or WARN line anywhere, one domain not
+ * calibrated or one OPP outside the clamp rules = the nominal table for all
+ * four domains.  The rules are the ones eem_clamp() applies, checked again
+ * on the final numbers: guard >= GUARD_WARM steps, nominal - MAX_DROP <=
+ * effective <= nominal, effective >= 600 mV, effective >= min(nominal,
+ * raw + guard), non-rising toward the faster OPPs.
+ */
+static const char *eem_apply_refusal(void)
+{
+	bool lower = false;
+	int d, i;
+
+	if (!E.ran)
+		return "SVS not run";
+	if (E.eem != 2)
+		return "eem is not 2 (apply)";
+	if (!E.devinfo_ok || !E.hw_ok)
+		return "no eFuse words or no SVS block";
+	if (E.why[0])
+		return "a global FALLBACK (all domains nominal)";
+	if (E.nnotes)
+		return "a FALLBACK or WARN line";
+	for (d = 0; d < EEM_NR_DVFS; d++) {
+		const struct eem_dom *dm = &E.d[d];
+
+		if (!dm->tried || !dm->ok || dm->why[0])
+			return "a domain is not calibrated";
+		if (dm->guard < GUARD_WARM)
+			return "guard below 3 steps";
+		for (i = 0; i < EEM_NR_FREQ; i++) {
+			u32 cand = EEM_TO_STEPS(dm->raw[i]) + dm->guard;
+
+			if (!dm->raw[i])
+				return "an OPP without an INIT02 voltage";
+			if (dm->eff[i] > dm->nom[i])
+				return "an effective voltage above nominal";
+			if (dm->eff[i] + MAX_DROP_STEPS < dm->nom[i])
+				return "an effective voltage more than 100 mV under nominal";
+			if (dm->eff[i] < FLOOR_STEPS)
+				return "an effective voltage under 600 mV";
+			if (dm->eff[i] < min_t(u32, dm->nom[i], cand))
+				return "an effective voltage under raw + guard";
+			if (i && dm->eff[i] > dm->eff[i - 1])
+				return "an effective table rising toward the faster OPPs";
+			lower |= dm->eff[i] != dm->nom[i];
+		}
+	}
+	if (!lower)
+		return "the effective table equals the nominal one";
+	return NULL;
+}
+
+const char *mcupm_eem_effective(u16 *eff)
+{
+	const char *why = eem_apply_refusal();
+	int d, i;
+
+	if (why)
+		return why;
+	for (d = 0; d < EEM_NR_DVFS; d++)
+		for (i = 0; i < EEM_NR_FREQ; i++)
+			eff[d * EEM_NR_FREQ + i] = E.d[d].eff[i];
+	return NULL;
+}
+
 /* ----------------------------------------------------------------- report */
 
 static void __printf(3, 4) eem_out(struct seq_file *s, struct device *dev,
@@ -724,7 +796,7 @@ static void eem_report(struct seq_file *s, struct device *dev, bool notes)
 	eem_out(s, dev, "mode eem=%d (%s), cpufreq mode=%d", E.eem,
 		E.eem == 0 ? "nominal, SVS not run" :
 		E.eem == 1 ? "compute and log" :
-			     "apply requested, not built in 28e: compute and log",
+			     "compute, apply if every check passes",
 		E.dvfs_mode);
 	if (!E.eem)
 		return;
@@ -786,8 +858,18 @@ static void eem_report(struct seq_file *s, struct device *dev, bool notes)
 				((int)dm->eff[i] - (int)dm->nom[i]) * STEP_UV);
 		}
 	}
-	eem_out(s, dev, "result NOT applied (eem=%d, 28e computes and logs only): MCUPM gets the nominal FY_26G26G table",
-		E.eem);
+	if (E.eem == 2) {
+		const char *why = eem_apply_refusal();
+
+		if (why)
+			eem_out(s, dev, "result NOT applied (eem=2): %s; MCUPM gets the nominal FY_26G26G table",
+				why);
+		else
+			eem_out(s, dev, "result passes every check (eem=2): offered to the driver, which checks it again (its 'eem: APPLY' line)");
+	} else {
+		eem_out(s, dev, "result NOT applied (eem=%d: compute and log only): MCUPM gets the nominal FY_26G26G table",
+			E.eem);
+	}
 }
 
 void mcupm_eem_show(struct seq_file *s)
@@ -823,16 +905,13 @@ void mcupm_eem_run(struct device *dev, int eem, int dvfs_mode,
 		eem_report(NULL, dev, false);
 		return;
 	}
-	if (eem == 2)
-		eem_note(dev, false, "eem=2 (apply) is not built into this image: compute and log only");
-
 	if (eem_read_devinfo(dev))
 		goto report;
 
-	/* separate segment guard for the DVFS start (mode=1): only a warning in 28e */
+	/* separate segment guard for the DVFS start (mode=1): only a warning (28e, 28a) */
 	seg = E.segword & 0xff;
 	if (seg != EEM_SEG_FY)
-		eem_note(dev, false, "segment guard: devinfo segment 0x%02x != 0x%02x: FY_26G26G is not this chip's table (cpufreq mode=%d continues; 28e only warns)",
+		eem_note(dev, false, "segment guard: devinfo segment 0x%02x != 0x%02x: FY_26G26G is not this chip's table (cpufreq mode=%d continues; only a warning)",
 			 seg, EEM_SEG_FY, dvfs_mode);
 	else
 		dev_info(dev, "eem: segment guard: devinfo segment 0x%02x = FY_26G26G (cpu level 0)\n",
