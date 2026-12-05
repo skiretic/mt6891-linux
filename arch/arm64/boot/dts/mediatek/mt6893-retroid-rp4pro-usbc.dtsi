@@ -44,8 +44,12 @@
  *   tarball) enters the mode and configures it (the PM1562 offers pin C
  *   only; typec_displayport picks C when offered).
  * - port@1 (SuperSpeed) -> the lane crossbar at i2c6 0x50 (below), the
- *   orientation switch and mode switch of this connector.  No
- *   "displayport" phandle: nothing drives a DP TX in this image.
+ *   orientation switch and mode switch of this connector.
+ * - displayport = <&dp_tx> (image 34dp, stage S4): typec_displayport sends
+ *   the partner's HPD to the DRM connector of the DP TX
+ *   (drm_connector_oob_hotplug_event() on that fwnode); the DP TX turns it
+ *   into its software HPD, as stock's usb_dp driver does.  Not a
+ *   fw_devlink supplier property: the TCPC does not wait for the DP TX.
  * - Sink PDOs stay 5 V only on purpose (charging safety): stock took 9 V
  *   1.34 A from the PM1562 (research/dp-altmode.md S0.5); a 9 V sink PDO
  *   is separate, later work.
@@ -83,6 +87,8 @@
 			source-pdos = <PDO_FIXED(5000, 1000, PDO_FIXED_DUAL_ROLE | PDO_FIXED_USB_COMM | PDO_FIXED_DATA_SWAP)>;
 			sink-pdos = <PDO_FIXED(5000, 3000, PDO_FIXED_USB_COMM)>;
 			op-sink-microwatt = <15000000>;
+			/* HPD to the DP TX connector (image 34dp, S4) */
+			displayport = <&dp_tx>;
 
 			altmodes {
 				displayport {
