@@ -738,18 +738,20 @@
 	};
 };
 
-/* ------------------------------------------------------- i2c3 (SGM41513 read) */
+/* ------------------------------------------------- i2c3 (SGM41513 kept off) */
 
 /*
  * i2c3 @11cb0000: the bus of the second charger, SGM41513 at 0x1a (stock
  * live.dts sgm4151x-charger@1a, driver sgm41513; also a "mediatek,nfc"
- * placeholder at 0x08 with no driver).  Enabled for READS FROM USERSPACE
- * ONLY (/dev/i2c-N, i2cget/i2cdump): there is deliberately NO child node,
- * so no driver binds to 0x1a and the kernel never addresses the chip.
- * The adapter has no I2C class, so no detect() scan runs on it either.
- * The charger's enable pin GPIO127 (nCE) and its IRQ GPIO5 are NOT
- * described here: both stay exactly as the boot loaders left them.
- * research/charging.md s3 step 0.
+ * placeholder at 0x08 with no driver).  Image 29i showed that under
+ * mainline the chip kept stock's settings and charged unmanaged toward
+ * 4.40 V; the child node below binds rp4pro-sgm41513, which at probe
+ * switches its charging off (CHG_CONFIG 0, watchdog off, VREG 4.208 V)
+ * and does nothing else, so the MT6360 does all charging.  The adapter
+ * has no I2C class, so no detect() scan runs on it.  The charger's enable
+ * pin GPIO127 (nCE) and its IRQ GPIO5 are NOT described here: their
+ * wiring is not known, both stay exactly as the boot loaders left them.
+ * research/charging.md, research/dual-charging-design.md.
  *
  * Clocks as stock (live.dts i2c3: <imp_iic_wrap_e 0>, <infracfg_ao APDMA>)
  * and mainline MT8192 (imp_iic_wrap_e I2C3 + AP_DMA): the IIC_WRAP_E gate
@@ -763,8 +765,8 @@
  * with the pad recipe proven on i2c0 (same PU/PD/RSEL + DRV_ADV pad type):
  * RSEL 3 + 1000 uA, so the bus does not depend on boot-loader pad state
  * and DRV_ADV is not cleared (research/touch.md s11).
- * 100 kHz (stock 400 kHz; the SGM41513 supports 100 and 400 kHz): reads
- * only, the slower clock gives the most margin.
+ * 100 kHz (stock 400 kHz; the SGM41513 supports 100 and 400 kHz): a few
+ * register accesses at boot only, the slower clock gives the most margin.
  */
 &pio {
 	i2c3_pins: i2c3-pins {
@@ -786,6 +788,12 @@
 	clock-names = "main", "dma", "arb";
 	pinctrl-names = "default";
 	pinctrl-0 = <&i2c3_pins>;
+
+	/* SGM41513 second charger: charging switched off at probe */
+	charger@1a {
+		compatible = "retroid,rp4pro-sgm41513";
+		reg = <0x1a>;
+	};
 };
 
 /* ------------------------------------------------------------ CPU idle / suspend */
