@@ -32,6 +32,7 @@
 #include <linux/module.h>
 #include <linux/of.h>
 #include <linux/platform_device.h>
+#include <linux/pm_runtime.h>
 #include <linux/regmap.h>
 
 #include <sound/jack.h>
@@ -43,6 +44,7 @@
 #include "../common/mtk-afe-platform-driver.h"
 #include "../common/mtk-soc-card.h"
 #include "../common/mtk-soundcard-driver.h"
+#include "mt8192-afe-clk.h"
 #include "mt8192-afe-common.h"
 #include "mt8192-afe-gpio.h"
 #include "mt8192-reg.h"
@@ -105,6 +107,157 @@ static int rp4pro_accdet_init(struct snd_soc_pcm_runtime *rtd)
 	return 0;
 }
 
+/* MT6359 MTKAIF RX phases 0..42 (as mt8192 and the vendor mt6885 card) */
+#define RP4PRO_MTKAIF_NUM_PHASE		42
+#define RP4PRO_MTKAIF_POLL_MAX		10000
+
+/*
+ * MTKAIF calibration, ported from mt8192_mt6359_mtkaif_calibration()
+ * (mt8192-mt6359-rt1015-rt5682.c).  The vendor mt6885 card (same AFE
+ * generation as MT6893) runs the same sequence with the same registers:
+ * AFE_AUD_PAD_TOP 0x38/0x39, topckgen CKSYS_AUD_TOP_CFG 0x32c / _MON 0x330,
+ * 0..42 phases, done bits 28-30, cycle nibbles 0-11.
+ *
+ * The MT6359 loops its MISO lanes back, the AP side measures the
+ * synchronizer pulse for every PMIC phase, and the last phase before the
+ * measured cycle count changes is kept per lane.  The ADDA capture path
+ * (mtk_adda_mtkaif_cfg_event) then uses mtkaif_chosen_phase /
+ * mtkaif_phase_cycle to set the RX clock inversion and lane delays;
+ * without a result it warns and captures with an uncalibrated phase.
+ *
+ * Runs once at card bind; powers the AFE and the MTKAIF pads for a moment.
+ */
+static void rp4pro_mtkaif_calibration(struct snd_soc_pcm_runtime *rtd)
+{
+	struct snd_soc_component *cmpnt_afe =
+		snd_soc_rtdcom_lookup(rtd, AFE_PCM_NAME);
+	struct snd_soc_component *cmpnt_codec =
+		snd_soc_rtd_to_codec(rtd, 0)->component;
+	struct mtk_base_afe *afe = snd_soc_component_get_drvdata(cmpnt_afe);
+	struct mt8192_afe_private *afe_priv = afe->platform_priv;
+	int cycle[3], prev_cycle[3] = { -1, -1, -1 };
+	int chosen[3];
+	unsigned int monitor = 0;
+	bool calib_ok = true;
+	int phase, counter, i, ret;
+	int last_phase = -1;
+
+	afe_priv->mtkaif_calibration_num_phase = RP4PRO_MTKAIF_NUM_PHASE;
+	for (i = 0; i < 3; i++) {
+		afe_priv->mtkaif_chosen_phase[i] = -1;
+		afe_priv->mtkaif_phase_cycle[i] = 0;
+	}
+
+	ret = pm_runtime_resume_and_get(afe->dev);
+	if (ret) {
+		dev_warn(afe->dev,
+			 "mtkaif calibration skipped: AFE resume failed (%d)\n",
+			 ret);
+		return;
+	}
+
+	mt8192_afe_gpio_request(afe->dev, true, MT8192_DAI_ADDA, 1);
+	mt8192_afe_gpio_request(afe->dev, true, MT8192_DAI_ADDA, 0);
+	mt8192_afe_gpio_request(afe->dev, true, MT8192_DAI_ADDA_CH34, 1);
+	mt8192_afe_gpio_request(afe->dev, true, MT8192_DAI_ADDA_CH34, 0);
+
+	mt6359_mtkaif_calibration_enable(cmpnt_codec);
+
+	/* set clock protocol 2 */
+	regmap_update_bits(afe->regmap, AFE_AUD_PAD_TOP, 0xff, 0x38);
+	regmap_update_bits(afe->regmap, AFE_AUD_PAD_TOP, 0xff, 0x39);
+
+	/* set test type to synchronizer pulse */
+	regmap_update_bits(afe_priv->topckgen, CKSYS_AUD_TOP_CFG, 0xffff, 0x4);
+
+	for (phase = 0; phase <= RP4PRO_MTKAIF_NUM_PHASE && calib_ok; phase++) {
+		bool done[3] = { false, false, false };
+
+		last_phase = phase;
+		mt6359_set_mtkaif_calibration_phase(cmpnt_codec,
+						    phase, phase, phase);
+
+		regmap_update_bits(afe_priv->topckgen, CKSYS_AUD_TOP_CFG,
+				   0x1, 0x1);
+
+		for (i = 0; i < 3; i++)
+			cycle[i] = -1;
+		counter = 0;
+		while (!done[0] || !done[1] || !done[2]) {
+			regmap_read(afe_priv->topckgen, CKSYS_AUD_TOP_MON,
+				    &monitor);
+			for (i = 0; i < 3; i++) {
+				done[i] = (monitor >> (28 + i)) & 0x1;
+				if (done[i])
+					cycle[i] = (monitor >> (4 * i)) & 0xf;
+			}
+
+			/* handle if never test done */
+			if (++counter > RP4PRO_MTKAIF_POLL_MAX) {
+				dev_err(afe->dev,
+					"mtkaif calibration: no test done at phase %d, cycles %d/%d/%d, monitor %#x\n",
+					phase, cycle[0], cycle[1], cycle[2],
+					monitor);
+				calib_ok = false;
+				break;
+			}
+		}
+
+		if (phase == 0) {
+			for (i = 0; i < 3; i++)
+				prev_cycle[i] = cycle[i];
+		}
+
+		for (i = 0; i < 3; i++) {
+			if (cycle[i] != prev_cycle[i] &&
+			    afe_priv->mtkaif_chosen_phase[i] < 0) {
+				afe_priv->mtkaif_chosen_phase[i] = phase - 1;
+				afe_priv->mtkaif_phase_cycle[i] = prev_cycle[i];
+			}
+		}
+
+		regmap_update_bits(afe_priv->topckgen, CKSYS_AUD_TOP_CFG,
+				   0x1, 0x0);
+
+		if (afe_priv->mtkaif_chosen_phase[0] >= 0 &&
+		    afe_priv->mtkaif_chosen_phase[1] >= 0 &&
+		    afe_priv->mtkaif_chosen_phase[2] >= 0)
+			break;
+	}
+
+	for (i = 0; i < 3; i++)
+		chosen[i] = max(afe_priv->mtkaif_chosen_phase[i], 0);
+
+	mt6359_set_mtkaif_calibration_phase(cmpnt_codec,
+					    chosen[0], chosen[1], chosen[2]);
+
+	/* disable rx fifo */
+	regmap_update_bits(afe->regmap, AFE_AUD_PAD_TOP, 0xff, 0x38);
+
+	mt6359_mtkaif_calibration_disable(cmpnt_codec);
+
+	mt8192_afe_gpio_request(afe->dev, false, MT8192_DAI_ADDA, 1);
+	mt8192_afe_gpio_request(afe->dev, false, MT8192_DAI_ADDA, 0);
+	mt8192_afe_gpio_request(afe->dev, false, MT8192_DAI_ADDA_CH34, 1);
+	mt8192_afe_gpio_request(afe->dev, false, MT8192_DAI_ADDA_CH34, 0);
+	pm_runtime_put(afe->dev);
+
+	/*
+	 * Always logged (mt8192 uses dev_dbg): -1 = no phase found for that
+	 * lane; capture then runs uncalibrated (ADDA_MTKAIF_CFG warns).
+	 */
+	dev_info(afe->dev,
+		 "mtkaif calibration %s: chosen phase %d/%d/%d, cycle %d/%d/%d (swept 0..%d, last monitor %#x)\n",
+		 calib_ok ? "done" : "FAILED",
+		 afe_priv->mtkaif_chosen_phase[0],
+		 afe_priv->mtkaif_chosen_phase[1],
+		 afe_priv->mtkaif_chosen_phase[2],
+		 afe_priv->mtkaif_phase_cycle[0],
+		 afe_priv->mtkaif_phase_cycle[1],
+		 afe_priv->mtkaif_phase_cycle[2],
+		 last_phase, monitor);
+}
+
 static int rp4pro_mt6359_init(struct snd_soc_pcm_runtime *rtd)
 {
 	struct snd_soc_component *cmpnt_afe =
@@ -114,14 +267,13 @@ static int rp4pro_mt6359_init(struct snd_soc_pcm_runtime *rtd)
 	struct mtk_base_afe *afe = snd_soc_component_get_drvdata(cmpnt_afe);
 	struct mt8192_afe_private *afe_priv = afe->platform_priv;
 
-	/*
-	 * Same MTKAIF protocol as mt8192/mt8195 with MT6359.  No MTKAIF
-	 * calibration: it only aligns the PMIC->AP (MISO, capture) phase, and
-	 * this card has no capture link yet.
-	 */
+	/* Same MTKAIF protocol as mt8192/mt8195 with MT6359. */
 	mt6359_set_mtkaif_protocol(cmpnt_codec,
 				   MT6359_MTKAIF_PROTOCOL_2_CLK_P2);
 	afe_priv->mtkaif_protocol = MTKAIF_PROTOCOL_2_CLK_P2;
+
+	/* Aligns the PMIC->AP (MISO, capture) phase; playback is unaffected. */
+	rp4pro_mtkaif_calibration(rtd);
 
 	return rp4pro_accdet_init(rtd);
 }
