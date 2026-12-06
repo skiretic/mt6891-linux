@@ -789,8 +789,9 @@
 	pinctrl-names = "default";
 	pinctrl-0 = <&i2c3_pins>;
 
-	/* SGM41513 second charger: charging switched off at probe */
-	charger@1a {
+	/* SGM41513 second charger: charging switched off at probe; only the
+	 * dual-charger coordinator (usbc.dtsi) switches it on (image 38c) */
+	sgm41513: charger@1a {
 		compatible = "retroid,rp4pro-sgm41513";
 		reg = <0x1a>;
 	};
