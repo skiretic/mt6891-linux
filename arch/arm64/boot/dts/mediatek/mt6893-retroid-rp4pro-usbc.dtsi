@@ -183,3 +183,19 @@
 		};
 	};
 };
+
+/*
+ * Dual-charger coordinator (rp4pro-dualchg, image 38c): lets the SGM41513
+ * add 500 mA in the bulk phase (input 500 mA, VREG 4.208 V, watchdog
+ * kicked), only with a fixed 5 V contract of the TCPM source that leaves
+ * room next to the MT6360, whose own limits (37c) it reads and never
+ * writes.  research/dual-charging-design.md.
+ */
+/ {
+	dual-charger {
+		compatible = "retroid,rp4pro-dualchg";
+		retroid,sgm41513 = <&sgm41513>;
+		retroid,charger = <&mt6360_chg>;
+		retroid,tcpm-psy = <&mt6360_tcpc>;
+	};
+};
