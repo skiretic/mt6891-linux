@@ -34,13 +34,19 @@ const char *mcupm_eem_effective(u16 *eff);
 void mcupm_eem_show(struct seq_file *s);
 
 /*
- * Image 35, run-time temperature bands.  The two guards the rules know, in
- * PMIC steps of 6.25 mV over the raw INIT02 code: +3 (18.75 mV, stock's hot
- * offset; ours at every temperature above the cold band) and +8 (50 mV,
- * stock's offset at <= 18 C).
+ * Image 35s, stock-exact temperature bands (vendor segment 0x10): guards in
+ * PMIC steps of 6.25 mV over the raw INIT02 code: mid +0, hot +3, cold +8
+ * with the cap raised to nominal + 8 (at most 0xb3 = 1118.75 mV).  Cold =
+ * coldest zone <= 18 C (or a zone unreadable); hot = hottest zone >= 82 C
+ * (stock 85 C; earlier only adds voltage).
  */
-#define MCUPM_EEM_GUARD_WARM	3
+#define MCUPM_EEM_GUARD_MID	0
+#define MCUPM_EEM_GUARD_HOT	3
 #define MCUPM_EEM_GUARD_COLD	8
+#define MCUPM_EEM_COLD_MC	18000
+#define MCUPM_EEM_HOT_MC	82000
+#define MCUPM_EEM_COLD_CAP	8
+#define MCUPM_EEM_VMAX_CLAMP	0xb3
 /*
  * NULL and @eff (64 vproc steps, domain-major) = the effective table for
  * @guard, computed from the boot's raw codes with the boot rules, only if the
@@ -48,7 +54,7 @@ void mcupm_eem_show(struct seq_file *s);
  * otherwise the reason, @eff untouched.
  */
 const char *mcupm_eem_band_table(u32 guard, u16 *eff);
-/* the guard (steps) domain @d's boot table was computed with; 0 if none */
+/* the guard (steps) domain @d's boot table was computed with; ~0 if @d is invalid */
 u32 mcupm_eem_guard(int d);
 /* coldest/hottest zone of domain @d in mC; 0 if all its zones read, else -ENODEV */
 int mcupm_eem_temps(int d, int *tmin, int *tmax);

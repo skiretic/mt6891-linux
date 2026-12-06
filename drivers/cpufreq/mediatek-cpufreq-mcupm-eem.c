@@ -26,7 +26,8 @@
  *  - four detectors on their own domains' frequencies (as the vendor), not
  *    the fork's L+B merge on the L frequencies;
  *  - LIMITVALS.VMIN = the vendor's 0x18 (550 mV), not the fork's 0x20, so the
- *    raw result is the one stock sees; the 600 mV floor is applied after;
+ *    raw result is the one stock sees; the floor is applied after (600 mV
+ *    up to image 35, stock's 550 mV since 35s);
  *  - completion is polled (INTST bit low, then the ISR's exact test:
  *    INTSTS == F0_COMPLETE and SVSEN[2:0] == INIT02) instead of IRQ 0xa8;
  *  - interpolation is the vendor's interpolate() (mtk_eem.c).
@@ -39,7 +40,8 @@
  * effective = raw + guard with guard = +3 steps always (= stock's hot case)
  * and +8 when the coldest zone is <= 18 C or a zone is unreadable; floor
  * 600 mV (vendor 550), never above nominal, non-rising, all four domains or
- * none.  The 28e/28a "no more than 100 mV under nominal" rule is gone: it was
+ * none.  Image 35s replaces the guards, cap and floor with stock's (see
+ * GUARD_MID below: +0 / +3 hot / +8 cold capped at nominal + 8, 550 mV).  The 28e/28a "no more than 100 mV under nominal" rule is gone: it was
  * ours, not the vendor's, and refused this unit's real values (106-181 mV
  * under).  In its place a wide sanity bound (MAX_DROP_STEPS, 200 mV) that
  * only catches nonsense (a wrong decode, a dead detector).  The "VDESIGN30 at
@@ -132,10 +134,24 @@
 /* voltage domains: EEM value e = 400 mV + e x 6.25 mV; PMIC step 6.25 mV from 0 */
 #define EEM_TO_STEPS(e)		((e) + 64)
 #define STEP_UV			6250
-#define GUARD_WARM		3	/* steps */
-#define GUARD_COLD		8	/* zone <= 18 C or not readable */
+/*
+ * Image 35s (stock-exact, my ruling 2026-12-05): stock's offsets for segment
+ * 0x10 over the raw code (vendor mtk_eem.c get_volt_table_in_thread(),
+ * mtk_eem_config.h): +0 between the bands, +8 when cold with the cap raised
+ * to nominal + 8 (t_clamp; at most CPU_PMIC_VMAX_CLAMP 0xb3 = 1118.75 mV), +3
+ * when hot; floor = the vendor VMIN_VAL 0x18 = 550 mV (every detector, no
+ * segment condition; stock's CSRAM held 550 mV at LL OPP14-15).  Ours enters
+ * hot at 82 C (stock 85 C: early only adds voltage) and takes an unreadable
+ * zone as cold (stock: no offset).
+ */
+#define GUARD_MID		0	/* steps */
+#define GUARD_HOT		3
+#define GUARD_COLD		8	/* coldest zone <= 18 C or a zone not readable */
 #define COLD_MC			18000
-#define FLOOR_STEPS		96	/* 600 mV */
+#define HOT_MC			82000	/* hottest zone >= : hot (stock 85000) */
+#define COLD_CAP_STEPS		8	/* stock t_clamp: cold cap = nominal + 8 */
+#define VMAX_CLAMP_STEPS	0xb3	/* stock CPU_PMIC_VMAX_CLAMP, 1118.75 mV */
+#define FLOOR_STEPS		88	/* 550 mV, stock VMIN_VAL 0x18 */
 #define MAX_DROP_STEPS		32	/* 200 mV: nonsense bound only (image 31) */
 
 /* Picachu (vendor get_picachu_efuse): signature word at base + 0x60000 */
@@ -185,6 +201,7 @@ struct eem_dom {
 	bool tried;			/* INIT02 started */
 	bool ok;			/* raw table complete and inside the clamp */
 	int temp_mc;			/* coldest of the domain's zones */
+	int temp_max;			/* hottest (35s: the hot band at boot) */
 	bool temp_ok;
 	u32 guard;			/* steps */
 	struct eem_seg_res seg[EEM_MAX_SEGS];
@@ -394,28 +411,23 @@ static void eem_picachu(struct device *dev, void __iomem *svs)
 
 static void eem_temps(struct device *dev)
 {
-	int d, z;
+	int d;
 
 	for (d = 0; d < EEM_NR_DVFS; d++) {
 		struct eem_dom *dm = &E.d[d];
 
-		dm->temp_ok = true;
-		dm->temp_mc = INT_MAX;
-		for (z = 0; z < 4; z++) {
-			const char *name = eem_zone[eem_cfg[d].big][z];
-			struct thermal_zone_device *tz;
-			int t;
-
-			tz = thermal_zone_get_zone_by_name(name);
-			if (IS_ERR_OR_NULL(tz) || thermal_zone_get_temp(tz, &t)) {
-				dm->temp_ok = false;
-				continue;
-			}
-			dm->temp_mc = min(dm->temp_mc, t);
-		}
-		dm->guard = (!dm->temp_ok || dm->temp_mc <= COLD_MC) ?
-			    GUARD_COLD : GUARD_WARM;
+		dm->temp_ok = !mcupm_eem_temps(d, &dm->temp_mc, &dm->temp_max);
+		dm->guard = (!dm->temp_ok || dm->temp_mc <= COLD_MC) ? GUARD_COLD :
+			    dm->temp_max >= HOT_MC ? GUARD_HOT : GUARD_MID;
 	}
+}
+
+/* 35s: the per-OPP cap: nominal, or nominal + 8 (at most 1118.75 mV) when cold (stock t_clamp) */
+static u32 eem_cap(u32 nom, u32 guard)
+{
+	if (guard != GUARD_COLD)
+		return nom;
+	return min_t(u32, nom + COLD_CAP_STEPS, max_t(u32, nom, VMAX_CLAMP_STEPS));
 }
 
 /* vendor mtk_eem.c interpolate(): y = frequency %, x = voltage */
@@ -588,8 +600,9 @@ static int eem_init02_det(struct device *dev, void __iomem *svs, int d)
 /*
  * v1 clamp (svs-eem.md s3.1.2 / s3.2), PMIC steps: cand = raw + guard; a cand
  * more than MAX_DROP (200 mV since image 31: nonsense only) under nominal is
- * a wrong decode -> domain nominal; otherwise eff = min(nominal, max(cand,
- * 600 mV)), then non-rising toward the faster OPPs.
+ * a wrong decode -> domain nominal; otherwise eff = min(cap, max(cand,
+ * floor)), then non-rising toward the faster OPPs.  35s: floor 550 mV, cap =
+ * nominal (nominal + 8 steps, at most 1118.75 mV, when cold), stock-exact.
  */
 static void eem_clamp(struct device *dev, int d)
 {
@@ -613,13 +626,14 @@ static void eem_clamp(struct device *dev, int d)
 	for (i = 0; i < EEM_NR_FREQ; i++) {
 		u32 cand = EEM_TO_STEPS(dm->raw[i]) + dm->guard;
 
-		dm->eff[i] = min_t(u32, dm->nom[i], max_t(u32, cand, FLOOR_STEPS));
+		dm->eff[i] = min_t(u32, eem_cap(dm->nom[i], dm->guard),
+				   max_t(u32, cand, FLOOR_STEPS));
 	}
 	for (i = EEM_NR_FREQ - 1; i > 0; i--)
 		if (dm->eff[i] > dm->eff[i - 1])
 			dm->eff[i - 1] = dm->eff[i];
 	for (i = 0; i < EEM_NR_FREQ; i++) {
-		if (dm->eff[i] > dm->nom[i] || dm->eff[i] < FLOOR_STEPS ||
+		if (dm->eff[i] > eem_cap(dm->nom[i], dm->guard) || dm->eff[i] < FLOOR_STEPS ||
 		    dm->eff[i] + MAX_DROP_STEPS < dm->nom[i] ||
 		    (i && dm->eff[i] > dm->eff[i - 1])) {
 			eem_fail_dom(dev, d, "OPP%d effective %u steps fails the final check",
@@ -743,9 +757,10 @@ out_clk:
  * calibrated or one OPP outside the clamp rules = the nominal table for all
  * four domains.  INFO lines (image 31: the LIMITVALS line) do not count.
  * The rules are the ones eem_clamp() applies, checked again on the final
- * numbers: guard >= GUARD_WARM steps, nominal - MAX_DROP (200 mV) <=
- * effective <= nominal, effective >= 600 mV, effective >= min(nominal,
- * raw + guard), non-rising toward the faster OPPs.
+ * numbers (35s, stock-exact): guard 0, 3 or 8 steps, nominal - MAX_DROP
+ * (200 mV) <= effective <= cap (nominal; nominal + 8 when cold), effective
+ * >= 550 mV, effective >= min(cap, raw + guard), non-rising toward the
+ * faster OPPs.
  */
 static const char *eem_apply_refusal(void)
 {
@@ -767,20 +782,21 @@ static const char *eem_apply_refusal(void)
 
 		if (!dm->tried || !dm->ok || dm->why[0])
 			return "a domain is not calibrated";
-		if (dm->guard < GUARD_WARM)
-			return "guard below 3 steps";
+		if (dm->guard != GUARD_MID && dm->guard != GUARD_HOT &&
+		    dm->guard != GUARD_COLD)
+			return "guard is not 0, 3 or 8 steps";
 		for (i = 0; i < EEM_NR_FREQ; i++) {
 			u32 cand = EEM_TO_STEPS(dm->raw[i]) + dm->guard;
 
 			if (!dm->raw[i])
 				return "an OPP without an INIT02 voltage";
-			if (dm->eff[i] > dm->nom[i])
-				return "an effective voltage above nominal";
+			if (dm->eff[i] > eem_cap(dm->nom[i], dm->guard))
+				return "an effective voltage above the cap (nominal, + 8 steps when cold)";
 			if (dm->eff[i] + MAX_DROP_STEPS < dm->nom[i])
 				return "an effective voltage more than 200 mV under nominal";
 			if (dm->eff[i] < FLOOR_STEPS)
-				return "an effective voltage under 600 mV";
-			if (dm->eff[i] < min_t(u32, dm->nom[i], cand))
+				return "an effective voltage under 550 mV";
+			if (dm->eff[i] < min_t(u32, eem_cap(dm->nom[i], dm->guard), cand))
 				return "an effective voltage under raw + guard";
 			if (i && dm->eff[i] > dm->eff[i - 1])
 				return "an effective table rising toward the faster OPPs";
@@ -809,11 +825,14 @@ const char *mcupm_eem_effective(u16 *eff)
  * Image 35 (run-time temperature bands): the effective table of one domain
  * for @guard steps, from the same raw INIT02 codes and with the same rules as
  * eem_clamp(): cand = raw + guard; a cand more than MAX_DROP under nominal =
- * refused; eff = min(nominal, max(cand, 600 mV)); non-rising toward the
- * faster OPPs; then the final checks of eem_apply_refusal().  -1 = every OPP
- * passes, else the first failing OPP.
+ * refused; eff = min(cap, max(cand, 550 mV)) (35s: cap = nominal, nominal + 8
+ * when cold); non-rising toward the faster OPPs; then the final checks of
+ * eem_apply_refusal().  -1 = every OPP passes, else the first failing OPP.
  */
-static_assert(GUARD_WARM == MCUPM_EEM_GUARD_WARM && GUARD_COLD == MCUPM_EEM_GUARD_COLD);
+static_assert(GUARD_MID == MCUPM_EEM_GUARD_MID && GUARD_HOT == MCUPM_EEM_GUARD_HOT &&
+	      GUARD_COLD == MCUPM_EEM_GUARD_COLD && COLD_MC == MCUPM_EEM_COLD_MC &&
+	      HOT_MC == MCUPM_EEM_HOT_MC && COLD_CAP_STEPS == MCUPM_EEM_COLD_CAP &&
+	      VMAX_CLAMP_STEPS == MCUPM_EEM_VMAX_CLAMP);
 
 static int eem_band_calc(const struct eem_dom *dm, u32 guard, u16 *out)
 {
@@ -824,7 +843,8 @@ static int eem_band_calc(const struct eem_dom *dm, u32 guard, u16 *out)
 
 		if (!dm->raw[i] || cand + MAX_DROP_STEPS < dm->nom[i])
 			return i;
-		out[i] = min_t(u32, dm->nom[i], max_t(u32, cand, FLOOR_STEPS));
+		out[i] = min_t(u32, eem_cap(dm->nom[i], guard),
+			       max_t(u32, cand, FLOOR_STEPS));
 	}
 	for (i = EEM_NR_FREQ - 1; i > 0; i--)
 		if (out[i] > out[i - 1])
@@ -832,9 +852,9 @@ static int eem_band_calc(const struct eem_dom *dm, u32 guard, u16 *out)
 	for (i = 0; i < EEM_NR_FREQ; i++) {
 		u32 cand = EEM_TO_STEPS(dm->raw[i]) + guard;
 
-		if (out[i] > dm->nom[i] || out[i] < FLOOR_STEPS ||
+		if (out[i] > eem_cap(dm->nom[i], guard) || out[i] < FLOOR_STEPS ||
 		    out[i] + MAX_DROP_STEPS < dm->nom[i] ||
-		    out[i] < min_t(u32, dm->nom[i], cand) ||
+		    out[i] < min_t(u32, eem_cap(dm->nom[i], guard), cand) ||
 		    (i && out[i] > out[i - 1]))
 			return i;
 	}
@@ -844,7 +864,7 @@ static int eem_band_calc(const struct eem_dom *dm, u32 guard, u16 *out)
 /*
  * Image 35: the whole 64-entry table for one guard (all four domains), only
  * if the boot result itself is accepted (eem_apply_refusal() == NULL), the
- * guard is one of the two the rules know (3 or 8 steps), every domain passes
+ * guard is one of the three the rules know (0, 3, 8 steps), every domain passes
  * eem_band_calc(), and the table for each domain's boot guard is exactly the
  * boot table (the same rules, computed twice).  Otherwise the reason, @eff
  * untouched.
@@ -857,8 +877,8 @@ const char *mcupm_eem_band_table(u32 guard, u16 *eff)
 
 	if (why)
 		return why;
-	if (guard != GUARD_WARM && guard != GUARD_COLD)
-		return "band guard is neither 3 nor 8 steps";
+	if (guard != GUARD_MID && guard != GUARD_HOT && guard != GUARD_COLD)
+		return "band guard is not 0, 3 or 8 steps";
 	for (d = 0; d < EEM_NR_DVFS; d++) {
 		const struct eem_dom *dm = &E.d[d];
 		u16 *o = t + d * EEM_NR_FREQ;
@@ -872,10 +892,10 @@ const char *mcupm_eem_band_table(u32 guard, u16 *eff)
 	return NULL;
 }
 
-/* Image 35: the guard (steps) the boot table of domain @d was computed with */
+/* Image 35: the guard (steps) the boot table of domain @d was computed with; ~0 if @d is invalid */
 u32 mcupm_eem_guard(int d)
 {
-	return d >= 0 && d < EEM_NR_DVFS ? E.d[d].guard : 0;
+	return d >= 0 && d < EEM_NR_DVFS ? E.d[d].guard : ~0u;
 }
 
 /*
@@ -968,10 +988,10 @@ static void eem_report(struct seq_file *s, struct device *dev, bool notes)
 		const struct eem_det_cfg *c = &eem_cfg[d];
 		struct eem_dom *dm = &E.d[d];
 
-		eem_out(s, dev, "%s: INIT02 %s; coldest %s zone %d mC%s, guard +%u steps (%u uV); %s",
+		eem_out(s, dev, "%s: INIT02 %s; zones %s coldest %d mC hottest %d mC%s, guard +%u steps (%u uV); %s",
 			c->name, !dm->tried ? "not run" : dm->ok ? "ok" : "failed",
-			c->big ? "cpu-big0..3" : "cpu-little0..3",
-			dm->temp_ok ? dm->temp_mc : 0,
+			d == 3 ? "cpu-little0..3 + cpu-big0..3" : c->big ? "cpu-big0..3" : "cpu-little0..3",
+			dm->temp_ok ? dm->temp_mc : 0, dm->temp_ok ? dm->temp_max : 0,
 			dm->temp_ok ? "" : " (a zone unreadable)", dm->guard,
 			dm->guard * STEP_UV,
 			dm->ok ? "effective = calibrated" : "effective = NOMINAL");
