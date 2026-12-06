@@ -20,6 +20,13 @@
  * identical), Qmax 5080 mAh, resampled every 5 %.  charge-full-design: stock
  * sysfs charge_full 5000000 (FINDINGS B1).  4.35 V = stock charger cv;
  * 3.40 V = stock SHUTDOWN_GAUGE0_VOLTAGE.
+ *
+ * Fuel gauge (rp4pro_battery, research/charging.md "Fuel gauge"): the
+ * MT6359 coulomb counter, scaled like stock (R_FG_VALUE 5 mOhm, CAR_TUNE_VALUE
+ * 100 -> 1000; boot log "Get car_tune_value from DT: 1000", "r_fg_value 50").
+ * factory-internal-resistance: profile R column mean 106.1 mOhm
+ * (battery0_profile_t0, 103-109) + stock FG_METER_RESISTANCE 10 mOhm, as
+ * stock's own OCV compensation uses (boot log "V 39607 I 6103 R 1054").
  */
 / {
 	rp4_battery: battery {
@@ -33,6 +40,7 @@
 		 * mt6360_charger limits (image 37c) */
 		constant-charge-current-max-microamp = <1500000>;
 		charge-term-current-microamp = <150000>;
+		factory-internal-resistance-micro-ohms = <116000>;
 		ocv-capacity-celsius = <25>;
 		ocv-capacity-table-0 = <4333000 100>, <4210000 95>, <4152000 90>,
 				       <4098000 85>, <4046000 80>, <4000000 75>,
@@ -58,6 +66,9 @@
 		retroid,charger = <&mt6360>;
 		retroid,charge-offset-microvolt = <100000>;
 		retroid,discharge-offset-microvolt = <50000>;
+		retroid,pmic = <&main_pmic>;
+		retroid,gauge-r-fg-micro-ohms = <5000>;
+		retroid,gauge-car-tune = <1000>;
 	};
 };
 
