@@ -24,7 +24,16 @@
  * descendant of the bus node for that property, so a vbus-supply anywhere
  * below i2c5 makes the bus wait for the charger behind it (image 23u).
  *
- * Sink PDO as chopin's working TCPM node (5 V only, USB comm).  Source
+ * Sink PDOs (PD 9 V, rp4pro-pd): vSafe5V 3 A (USB comm, as before) and
+ * stock's fixed 9 V 2 A (stock type_c_port0 pd,sink-pdo-data 0x0002d0c8;
+ * stock's PPS APDO 3.0-5.9 V 3 A is left out: nothing here drives PPS).
+ * op-sink-microwatt 18 W = 9 V x 2 A, the power stock's sink PDO asks for
+ * (stock logs "cap miss match" below it, TCPM sets the RDO mismatch bit).
+ * TCPM requests the source PDO with the most power that a sink PDO covers,
+ * so 9 V when the source offers at least as much power there as at 5 V,
+ * at min(source current, 2 A).  The charging coordinator (dual-charger)
+ * allows the 9 V PDO through tcpci_mt6360 and falls back to 5 V on any
+ * fault (research/charging.md "PD 9 V").  Source
  * PDO 5 V 1 A with stock's Source_Capabilities flags (image 33): dual-role
  * power, USB comm, dual-role data.  Stock's type_c_port0 dpm_caps
  * (live.dts; log "dpm_caps = 0x0000e18b") set local_dr_power,
@@ -50,9 +59,9 @@
  *   (drm_connector_oob_hotplug_event() on that fwnode); the DP TX turns it
  *   into its software HPD, as stock's usb_dp driver does.  Not a
  *   fw_devlink supplier property: the TCPC does not wait for the DP TX.
- * - Sink PDOs stay 5 V only on purpose (charging safety): stock took 9 V
- *   1.34 A from the PM1562 (research/dp-altmode.md S0.5); a 9 V sink PDO
- *   is separate, later work.
+ * - Sink: stock took 9 V 1.34 A from the PM1562 after its PR_Swap
+ *   (research/dp-altmode.md S0.5); with the 9 V sink PDO TCPM picks the
+ *   same PDO (12.06 W > 2.5 W at 5 V; 20 V has no sink PDO).
  */
 
 #include <dt-bindings/usb/pd.h>
@@ -60,8 +69,12 @@
 &mt6360 {
 	mt6360_chg: charger {
 		compatible = "mediatek,mt6360-chg";
-		/* driver default, stated: only 5 V is ever requested (sink-pdos) */
-		richtek,vinovp-microvolt = <6500000>;
+		/*
+		 * PD 9 V: input OVP 11 V (the driver's step above 6.5 V; stock
+		 * charged through the MT6360 at 9 V, so its OVP was above 9 V).
+		 * MIVR follows the contract in the driver (7.8 V at 9 V).
+		 */
+		richtek,vinovp-microvolt = <11000000>;
 		/*
 		 * Charge limits (image 37c, rp4pro-local mt6360_charger): ICHG /
 		 * CV / IEOC from the battery node, at most 1.5 A / 4.35 V; AICR
@@ -94,8 +107,9 @@
 			power-role = "dual";
 			try-power-role = "sink";
 			source-pdos = <PDO_FIXED(5000, 1000, PDO_FIXED_DUAL_ROLE | PDO_FIXED_USB_COMM | PDO_FIXED_DATA_SWAP)>;
-			sink-pdos = <PDO_FIXED(5000, 3000, PDO_FIXED_USB_COMM)>;
-			op-sink-microwatt = <15000000>;
+			sink-pdos = <PDO_FIXED(5000, 3000, PDO_FIXED_USB_COMM)
+				     PDO_FIXED(9000, 2000, 0)>;
+			op-sink-microwatt = <18000000>;
 			/* HPD to the DP TX connector (image 34dp, S4) */
 			displayport = <&dp_tx>;
 
@@ -187,9 +201,10 @@
 /*
  * Dual-charger coordinator (rp4pro-dualchg, image 38c): lets the SGM41513
  * add 500 mA in the bulk phase (input 500 mA, VREG 4.208 V, watchdog
- * kicked), only with a fixed 5 V contract of the TCPM source that leaves
- * room next to the MT6360, whose own limits (37c) it reads and never
- * writes.  research/dual-charging-design.md.
+ * kicked), only with a fixed 5 V or 9 V contract of the TCPM source that
+ * leaves room next to the MT6360, whose own limits (37c) it reads and never
+ * writes.  research/dual-charging-design.md.  PD 9 V: it also decides
+ * whether the sink may use the 9 V PDO (fallback to 5 V on any fault).
  */
 / {
 	dual-charger {
