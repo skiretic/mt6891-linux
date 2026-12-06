@@ -10,6 +10,7 @@
 #include <linux/module.h>
 #include <linux/of.h>
 #include <linux/platform_device.h>
+#include <linux/power/rp4pro-dualchg.h>
 #include <linux/regmap.h>
 #include <linux/regulator/consumer.h>
 #include <linux/usb/role.h>
@@ -310,6 +311,17 @@ static irqreturn_t mt6360_irq(int irq, void *dev_id)
 	return tcpci_irq(mti->tcpci);
 }
 
+/*
+ * rp4pro PD 9 V: the hook the charging coordinator (rp4pro-dualchg) uses to
+ * limit the sink to 5 V on a fault and to allow 9 V again after an unplug.
+ */
+static int mt6360_rp4_pd_5v(void *ctx, bool only_5v)
+{
+	struct mt6360_tcpc_info *mti = ctx;
+
+	return tcpm_rp4pro_sink_5v_only(tcpci_get_tcpm_port(mti->tcpci), only_5v);
+}
+
 static int mt6360_tcpc_probe(struct platform_device *pdev)
 {
 	struct mt6360_tcpc_info *mti;
@@ -349,10 +361,23 @@ static int mt6360_tcpc_probe(struct platform_device *pdev)
 		return PTR_ERR(mti->tcpci);
 	}
 
+	/*
+	 * rp4pro PD 9 V: before any PD message can arrive (no IRQ yet), the
+	 * coordinator sets the sink to what it allows (5 V only until it has
+	 * looked at the chargers).  Without it nothing would watch a 9 V
+	 * contract, so the sink stays at 5 V.
+	 */
+	ret = rp4pro_dualchg_register_pd(dev_fwnode(&pdev->dev), mt6360_rp4_pd_5v, mti);
+	if (ret) {
+		tcpm_rp4pro_sink_5v_only(tcpci_get_tcpm_port(mti->tcpci), true);
+		dev_info(mti->dev, "rp4pro: no charging coordinator (%d): PD sink 5 V only\n", ret);
+	}
+
 	ret = devm_request_threaded_irq(mti->dev, mti->irq, NULL, mt6360_irq, IRQF_ONESHOT,
 					dev_name(&pdev->dev), mti);
 	if (ret) {
 		dev_err(mti->dev, "Failed to register irq\n");
+		rp4pro_dualchg_unregister_pd(mti);
 		tcpci_unregister_port(mti->tcpci);
 		return ret;
 	}
@@ -394,6 +419,7 @@ static int mt6360_tcpc_probe(struct platform_device *pdev)
 				  MT6360_ALERT_MASK);
 	if (ret) {
 		dev_err(mti->dev, "Failed to unmask alerts\n");
+		rp4pro_dualchg_unregister_pd(mti);
 		tcpci_unregister_port(mti->tcpci);
 		return ret;
 	}
@@ -412,6 +438,7 @@ static void mt6360_tcpc_remove(struct platform_device *pdev)
 	struct mt6360_tcpc_info *mti = platform_get_drvdata(pdev);
 
 	disable_irq(mti->irq);
+	rp4pro_dualchg_unregister_pd(mti);
 	tcpci_unregister_port(mti->tcpci);
 	if (mti->vbus_on)
 		regulator_disable(mti->vbus);
