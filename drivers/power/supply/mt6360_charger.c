@@ -117,7 +117,14 @@
  *   for this driver's OTG regulator).  Source online with current_max > 0:
  *   AICR = min(current_max, 1.5 A); anything else (no contract, Type-C
  *   default current, BC1.2 SDP, TCPM not there yet): 500 mA.
- * - MIVR 4.4 V, static (stock DT value; stock's dynamic MIVR is not copied).
+ * - MIVR 4.4 V (stock DT value) for a 5 V source.  PD 9 V: a fixed 9 V
+ *   contract (TCPM voltage_max 8.5..9.5 V, online fixed) above the sink
+ *   standby current (> 500 mA) gets MIVR = contract - 1.2 V = 7.8 V, the
+ *   value stock's mtk_pdc_setup() programs at 9 V (stock log "MIVR =
+ *   7800mV" next to "vbus:9000 input_cur:1340"); while TCPM holds standby
+ *   current around a voltage change, MIVR is 4.4 V, so it is low before
+ *   VBUS goes down.  A contract above 9.5 V (no sink PDO asks for one):
+ *   AICR 500 mA, MIVR 4.4 V.
  * - sysfs writes of ICHG / CV / AICR / IEOC can only lower these limits;
  *   MIVR is read-only.
  * Applied at probe, on every change of the TCPM supply and on every VBUS
@@ -130,6 +137,11 @@
 #define MT6360_RP4_ICHG_DEFAULT	500000
 #define MT6360_RP4_IEOC_DEFAULT	150000
 #define MT6360_RP4_MIVR		4400000
+#define MT6360_RP4_HV_MIN_UV	8500000
+#define MT6360_RP4_HV_MAX_UV	9500000
+#define MT6360_RP4_HV_MIN_UA	500000	/* above TCPM's sink standby current */
+#define MT6360_RP4_HV_MIVR_DROP	1200000	/* stock: 9000 mV contract -> MIVR 7800 mV */
+#define MT6360_RP4_TCPM_FIXED	1	/* tcpm.c TCPM_PSY_FIXED_ONLINE */
 
 enum {
 	MT6360_RANGE_VMIVR,
@@ -170,6 +182,7 @@ struct mt6360_chg_info {
 	u32 ichg_max, cv_max, ieoc_bat;
 	u32 ichg_set, cv_set, ieoc_set;
 	u32 aicr_src, aicr_user, aicr_now;
+	u32 mivr_src, mivr_now;
 };
 
 enum mt6360_iinlmtsel {
@@ -487,11 +500,24 @@ static u32 mt6360_rp4_limit(int dt, u32 dflt, u32 cap)
 	return min(v, cap);
 }
 
-static u32 mt6360_rp4_pick_aicr(bool have_src, int online, int current_max)
+static u32 mt6360_rp4_pick_aicr(bool have_src, int online, int current_max,
+				int voltage_max)
 {
-	if (!have_src || online <= 0 || current_max <= 0)
+	if (!have_src || online <= 0 || current_max <= 0 ||
+	    voltage_max > MT6360_RP4_HV_MAX_UV)
 		return MT6360_RP4_AICR_DEFAULT;
 	return min_t(u32, current_max, MT6360_RP4_AICR_CAP);
+}
+
+static u32 mt6360_rp4_pick_mivr(bool have_src, int online, int current_max,
+				int voltage_max)
+{
+	if (have_src && online == MT6360_RP4_TCPM_FIXED &&
+	    current_max > MT6360_RP4_HV_MIN_UA &&
+	    voltage_max >= MT6360_RP4_HV_MIN_UV &&
+	    voltage_max <= MT6360_RP4_HV_MAX_UV)
+		return voltage_max - MT6360_RP4_HV_MIVR_DROP;
+	return MT6360_RP4_MIVR;
 }
 
 /* the caller holds rp4_lock; every write rounds down (selector_within) */
@@ -499,7 +525,7 @@ static int mt6360_rp4_write(struct mt6360_chg_info *mci)
 {
 	const union power_supply_propval cv = { .intval = mci->cv_set };
 	const union power_supply_propval ieoc = { .intval = mci->ieoc_set };
-	const union power_supply_propval mivr = { .intval = MT6360_RP4_MIVR };
+	const union power_supply_propval mivr = { .intval = mci->mivr_src };
 	const union power_supply_propval ichg = { .intval = mci->ichg_set };
 	union power_supply_propval aicr = { .intval = min(mci->aicr_src, mci->aicr_user) };
 	int ret;
@@ -513,17 +539,19 @@ static int mt6360_rp4_write(struct mt6360_chg_info *mci)
 		ret = mt6360_charger_set_ichg(mci, &ichg);
 	if (!ret)
 		ret = mt6360_charger_set_aicr(mci, &aicr);
-	if (!ret && aicr.intval != mci->aicr_now)
-		dev_info(mci->dev, "rp4pro: input current limit %d uA (source %u uA, sysfs %u uA)\n",
-			 aicr.intval, mci->aicr_src, mci->aicr_user);
-	if (!ret)
+	if (!ret && (aicr.intval != mci->aicr_now || mivr.intval != mci->mivr_now))
+		dev_info(mci->dev, "rp4pro: input current limit %d uA (source %u uA, sysfs %u uA), MIVR %d uV\n",
+			 aicr.intval, mci->aicr_src, mci->aicr_user, mivr.intval);
+	if (!ret) {
 		mci->aicr_now = aicr.intval;
+		mci->mivr_now = mivr.intval;
+	}
 	return ret;
 }
 
 static void mt6360_rp4_update(struct mt6360_chg_info *mci)
 {
-	union power_supply_propval on = {}, cur = {};
+	union power_supply_propval on = {}, cur = {}, volt = {};
 	struct power_supply *src = NULL;
 	bool have = false;
 	int ret;
@@ -532,11 +560,13 @@ static void mt6360_rp4_update(struct mt6360_chg_info *mci)
 		src = power_supply_get_by_reference(dev_fwnode(mci->dev), "retroid,tcpm-psy");
 	if (!IS_ERR_OR_NULL(src)) {
 		have = !power_supply_get_property(src, POWER_SUPPLY_PROP_ONLINE, &on) &&
-		       !power_supply_get_property(src, POWER_SUPPLY_PROP_CURRENT_MAX, &cur);
+		       !power_supply_get_property(src, POWER_SUPPLY_PROP_CURRENT_MAX, &cur) &&
+		       !power_supply_get_property(src, POWER_SUPPLY_PROP_VOLTAGE_MAX, &volt);
 		power_supply_put(src);
 	}
 	mutex_lock(&mci->rp4_lock);
-	mci->aicr_src = mt6360_rp4_pick_aicr(have, on.intval, cur.intval);
+	mci->aicr_src = mt6360_rp4_pick_aicr(have, on.intval, cur.intval, volt.intval);
+	mci->mivr_src = mt6360_rp4_pick_mivr(have, on.intval, cur.intval, volt.intval);
 	ret = mt6360_rp4_write(mci);
 	mutex_unlock(&mci->rp4_lock);
 	if (ret)
@@ -625,6 +655,7 @@ static int mt6360_rp4_init(struct mt6360_chg_info *mci)
 	mci->ichg_set = mci->ichg_max;
 	mci->cv_set = mci->cv_max;
 	mci->ieoc_set = mci->ieoc_bat;
+	mci->mivr_src = MT6360_RP4_MIVR;
 	mutex_unlock(&mci->rp4_lock);
 
 	INIT_WORK(&mci->rp4_work, mt6360_rp4_work);
@@ -645,9 +676,10 @@ static int mt6360_rp4_init(struct mt6360_chg_info *mci)
 		if (ret)
 			return ret;
 	}
-	dev_info(mci->dev, "rp4pro: ICHG %u uA, CV %u uV, IEOC %u uA (%s), MIVR %u uV, AICR %s, caps %u uA / %u uV\n",
+	dev_info(mci->dev, "rp4pro: ICHG %u uA, CV %u uV, IEOC %u uA (%s), MIVR %u uV (fixed 9 V contract: contract - %u uV), VINOVP %u uV, AICR %s, caps %u uA / %u uV\n",
 		 mci->ichg_max, mci->cv_max, mci->ieoc_bat, bat ? "monitored battery" : "no battery node: defaults",
-		 MT6360_RP4_MIVR, mci->rp4_src ? "from the TCPM source" : "500000 uA (no retroid,tcpm-psy)",
+		 MT6360_RP4_MIVR, MT6360_RP4_HV_MIVR_DROP, mci->vinovp,
+		 mci->rp4_src ? "from the TCPM source" : "500000 uA (no retroid,tcpm-psy)",
 		 MT6360_RP4_ICHG_CAP, MT6360_RP4_CV_CAP);
 	mt6360_rp4_update(mci);
 	return 0;
