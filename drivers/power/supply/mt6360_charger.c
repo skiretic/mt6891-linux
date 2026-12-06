@@ -4,6 +4,7 @@
  */
 
 #include <linux/devm-helpers.h>
+#include <linux/fwnode.h>
 #include <linux/init.h>
 #include <linux/interrupt.h>
 #include <linux/kernel.h>
@@ -103,6 +104,33 @@
 #define MT6360_IEOC_MAX		850000
 #define MT6360_IEOC_STEP	50000
 
+/*
+ * rp4pro local (Retroid Pocket 4 Pro, image 37c): the driver sets the charge
+ * limits itself, never above stock's chg1 (MT6360) values:
+ * - ICHG, CV and IEOC come from the monitored battery (simple-battery
+ *   constant-charge-current-max-microamp, constant-charge-voltage-max-
+ *   microvolt, charge-term-current-microamp), capped at 1.5 A / 4.35 V.
+ *   Without a battery node: ICHG 500 mA (LK's value), CV 4.35 V, IEOC 150 mA.
+ * - AICR follows the USB-C source: the TCPM power supply of the node named by
+ *   "retroid,tcpm-psy" (not "power-supplies": the power_supply core would
+ *   then defer this driver until TCPM registers, and the TCPC itself waits
+ *   for this driver's OTG regulator).  Source online with current_max > 0:
+ *   AICR = min(current_max, 1.5 A); anything else (no contract, Type-C
+ *   default current, BC1.2 SDP, TCPM not there yet): 500 mA.
+ * - MIVR 4.4 V, static (stock DT value; stock's dynamic MIVR is not copied).
+ * - sysfs writes of ICHG / CV / AICR / IEOC can only lower these limits;
+ *   MIVR is read-only.
+ * Applied at probe, on every change of the TCPM supply and on every VBUS
+ * change (re-applied in case the chip reset a limit on a replug).
+ */
+#define MT6360_RP4_ICHG_CAP	1500000
+#define MT6360_RP4_CV_CAP	4350000
+#define MT6360_RP4_AICR_CAP	1500000
+#define MT6360_RP4_AICR_DEFAULT	500000
+#define MT6360_RP4_ICHG_DEFAULT	500000
+#define MT6360_RP4_IEOC_DEFAULT	150000
+#define MT6360_RP4_MIVR		4400000
+
 enum {
 	MT6360_RANGE_VMIVR,
 	MT6360_RANGE_ICHG,
@@ -134,6 +162,14 @@ struct mt6360_chg_info {
 	bool bc12_en;
 	int psy_usb_type;
 	struct work_struct chrdet_work;
+	/* rp4pro local: limits (uA / uV), see MT6360_RP4_* */
+	struct mutex rp4_lock;
+	struct work_struct rp4_work;
+	struct notifier_block rp4_nb;
+	struct fwnode_handle *rp4_src;
+	u32 ichg_max, cv_max, ieoc_bat;
+	u32 ichg_set, cv_set, ieoc_set;
+	u32 aicr_src, aicr_user, aicr_now;
 };
 
 enum mt6360_iinlmtsel {
@@ -269,7 +305,7 @@ static int mt6360_charger_get_ichg(struct mt6360_chg_info *mci,
 static int mt6360_charger_get_max_ichg(struct mt6360_chg_info *mci,
 				       union power_supply_propval *val)
 {
-	val->intval = MT6360_ICHG_MAX;
+	val->intval = mci->ichg_max;
 	return 0;
 }
 
@@ -292,7 +328,7 @@ static int mt6360_charger_get_cv(struct mt6360_chg_info *mci,
 static int mt6360_charger_get_max_cv(struct mt6360_chg_info *mci,
 				     union power_supply_propval *val)
 {
-	val->intval = MT6360_VOREG_MAX;
+	val->intval = mci->cv_max;
 	return 0;
 }
 
@@ -414,7 +450,7 @@ static int mt6360_charger_set_mivr(struct mt6360_chg_info *mci,
 
 	linear_range_get_selector_within(&mt6360_chg_range[MT6360_RANGE_VMIVR], val->intval, &sel);
 	return regmap_update_bits(mci->regmap,
-				  MT6360_PMU_CHG_CTRL3,
+				  MT6360_PMU_CHG_CTRL6,
 				  MT6360_VMIVR_MASK,
 				  sel << MT6360_VMIVR_SHFT);
 }
@@ -441,6 +477,180 @@ static int mt6360_charger_set_ieoc(struct mt6360_chg_info *mci,
 				  MT6360_PMU_CHG_CTRL9,
 				  MT6360_IEOC_MASK,
 				  sel << MT6360_IEOC_SHFT);
+}
+
+/* rp4pro local: limit selection (pure functions) and application */
+static u32 mt6360_rp4_limit(int dt, u32 dflt, u32 cap)
+{
+	u32 v = dt > 0 ? dt : dflt;
+
+	return min(v, cap);
+}
+
+static u32 mt6360_rp4_pick_aicr(bool have_src, int online, int current_max)
+{
+	if (!have_src || online <= 0 || current_max <= 0)
+		return MT6360_RP4_AICR_DEFAULT;
+	return min_t(u32, current_max, MT6360_RP4_AICR_CAP);
+}
+
+/* the caller holds rp4_lock; every write rounds down (selector_within) */
+static int mt6360_rp4_write(struct mt6360_chg_info *mci)
+{
+	const union power_supply_propval cv = { .intval = mci->cv_set };
+	const union power_supply_propval ieoc = { .intval = mci->ieoc_set };
+	const union power_supply_propval mivr = { .intval = MT6360_RP4_MIVR };
+	const union power_supply_propval ichg = { .intval = mci->ichg_set };
+	union power_supply_propval aicr = { .intval = min(mci->aicr_src, mci->aicr_user) };
+	int ret;
+
+	ret = mt6360_charger_set_cv(mci, &cv);
+	if (!ret)
+		ret = mt6360_charger_set_ieoc(mci, &ieoc);
+	if (!ret)
+		ret = mt6360_charger_set_mivr(mci, &mivr);
+	if (!ret)
+		ret = mt6360_charger_set_ichg(mci, &ichg);
+	if (!ret)
+		ret = mt6360_charger_set_aicr(mci, &aicr);
+	if (!ret && aicr.intval != mci->aicr_now)
+		dev_info(mci->dev, "rp4pro: input current limit %d uA (source %u uA, sysfs %u uA)\n",
+			 aicr.intval, mci->aicr_src, mci->aicr_user);
+	if (!ret)
+		mci->aicr_now = aicr.intval;
+	return ret;
+}
+
+static void mt6360_rp4_update(struct mt6360_chg_info *mci)
+{
+	union power_supply_propval on = {}, cur = {};
+	struct power_supply *src = NULL;
+	bool have = false;
+	int ret;
+
+	if (mci->rp4_src)
+		src = power_supply_get_by_reference(dev_fwnode(mci->dev), "retroid,tcpm-psy");
+	if (!IS_ERR_OR_NULL(src)) {
+		have = !power_supply_get_property(src, POWER_SUPPLY_PROP_ONLINE, &on) &&
+		       !power_supply_get_property(src, POWER_SUPPLY_PROP_CURRENT_MAX, &cur);
+		power_supply_put(src);
+	}
+	mutex_lock(&mci->rp4_lock);
+	mci->aicr_src = mt6360_rp4_pick_aicr(have, on.intval, cur.intval);
+	ret = mt6360_rp4_write(mci);
+	mutex_unlock(&mci->rp4_lock);
+	if (ret)
+		dev_err(mci->dev, "rp4pro: limits not applied (%d)\n", ret);
+}
+
+static void mt6360_rp4_work(struct work_struct *work)
+{
+	mt6360_rp4_update(container_of(work, struct mt6360_chg_info, rp4_work));
+}
+
+static int mt6360_rp4_psy_notifier(struct notifier_block *nb,
+				   unsigned long event, void *data)
+{
+	struct mt6360_chg_info *mci = container_of(nb, struct mt6360_chg_info, rp4_nb);
+	struct power_supply *psy = data;
+
+	if (event == PSY_EVENT_PROP_CHANGED && psy->dev.parent &&
+	    dev_fwnode(psy->dev.parent) == mci->rp4_src)
+		schedule_work(&mci->rp4_work);
+	return NOTIFY_OK;
+}
+
+/* sysfs writes: only at or below the limits in force */
+static int mt6360_rp4_set_property(struct mt6360_chg_info *mci,
+				   enum power_supply_property psp, int val)
+{
+	int ret;
+
+	if (val < 0)
+		return -EINVAL;
+	mutex_lock(&mci->rp4_lock);
+	switch (psp) {
+	case POWER_SUPPLY_PROP_CONSTANT_CHARGE_CURRENT:
+		mci->ichg_set = min_t(u32, val, mci->ichg_max);
+		break;
+	case POWER_SUPPLY_PROP_CONSTANT_CHARGE_VOLTAGE:
+		mci->cv_set = min_t(u32, val, mci->cv_max);
+		break;
+	case POWER_SUPPLY_PROP_INPUT_CURRENT_LIMIT:
+		mci->aicr_user = min_t(u32, val, MT6360_RP4_AICR_CAP);
+		break;
+	default:	/* POWER_SUPPLY_PROP_CHARGE_TERM_CURRENT */
+		mci->ieoc_set = val;
+		break;
+	}
+	ret = mt6360_rp4_write(mci);
+	mutex_unlock(&mci->rp4_lock);
+	return ret;
+}
+
+static void mt6360_rp4_put_src(void *data)
+{
+	fwnode_handle_put(data);
+}
+
+static void mt6360_rp4_unreg_nb(void *data)
+{
+	power_supply_unreg_notifier(data);
+}
+
+/* after the IRQs are gone: chrdet_work can still queue rp4_work, so it goes first */
+static void mt6360_rp4_cancel(void *data)
+{
+	struct mt6360_chg_info *mci = data;
+
+	cancel_work_sync(&mci->chrdet_work);
+	cancel_work_sync(&mci->rp4_work);
+}
+
+static int mt6360_rp4_init(struct mt6360_chg_info *mci)
+{
+	struct power_supply_battery_info *info;
+	struct fwnode_handle *src;
+	bool bat;
+	int ret;
+
+	bat = !power_supply_get_battery_info(mci->psy, &info);
+	mutex_lock(&mci->rp4_lock);
+	mci->ichg_max = mt6360_rp4_limit(bat ? info->constant_charge_current_max_ua : -EINVAL,
+					  MT6360_RP4_ICHG_DEFAULT, MT6360_RP4_ICHG_CAP);
+	mci->cv_max = mt6360_rp4_limit(bat ? info->constant_charge_voltage_max_uv : -EINVAL,
+					MT6360_RP4_CV_CAP, MT6360_RP4_CV_CAP);
+	mci->ieoc_bat = mt6360_rp4_limit(bat ? info->charge_term_current_ua : -EINVAL,
+					  MT6360_RP4_IEOC_DEFAULT, MT6360_IEOC_MAX);
+	mci->ichg_set = mci->ichg_max;
+	mci->cv_set = mci->cv_max;
+	mci->ieoc_set = mci->ieoc_bat;
+	mutex_unlock(&mci->rp4_lock);
+
+	INIT_WORK(&mci->rp4_work, mt6360_rp4_work);
+	ret = devm_add_action_or_reset(mci->dev, mt6360_rp4_cancel, mci);
+	if (ret)
+		return ret;
+	src = fwnode_find_reference(dev_fwnode(mci->dev), "retroid,tcpm-psy", 0);
+	if (!IS_ERR(src)) {
+		ret = devm_add_action_or_reset(mci->dev, mt6360_rp4_put_src, src);
+		if (ret)
+			return ret;
+		mci->rp4_src = src;
+		mci->rp4_nb.notifier_call = mt6360_rp4_psy_notifier;
+		ret = power_supply_reg_notifier(&mci->rp4_nb);
+		if (ret)
+			return ret;
+		ret = devm_add_action_or_reset(mci->dev, mt6360_rp4_unreg_nb, &mci->rp4_nb);
+		if (ret)
+			return ret;
+	}
+	dev_info(mci->dev, "rp4pro: ICHG %u uA, CV %u uV, IEOC %u uA (%s), MIVR %u uV, AICR %s, caps %u uA / %u uV\n",
+		 mci->ichg_max, mci->cv_max, mci->ieoc_bat, bat ? "monitored battery" : "no battery node: defaults",
+		 MT6360_RP4_MIVR, mci->rp4_src ? "from the TCPM source" : "500000 uA (no retroid,tcpm-psy)",
+		 MT6360_RP4_ICHG_CAP, MT6360_RP4_CV_CAP);
+	mt6360_rp4_update(mci);
+	return 0;
 }
 
 static int mt6360_charger_get_property(struct power_supply *psy,
@@ -505,22 +715,13 @@ static int mt6360_charger_set_property(struct power_supply *psy,
 		ret = mt6360_charger_set_online(mci, val);
 		break;
 	case POWER_SUPPLY_PROP_CONSTANT_CHARGE_CURRENT:
-		ret = mt6360_charger_set_ichg(mci, val);
-		break;
 	case POWER_SUPPLY_PROP_CONSTANT_CHARGE_VOLTAGE:
-		ret = mt6360_charger_set_cv(mci, val);
-		break;
 	case POWER_SUPPLY_PROP_INPUT_CURRENT_LIMIT:
-		ret = mt6360_charger_set_aicr(mci, val);
-		break;
-	case POWER_SUPPLY_PROP_INPUT_VOLTAGE_LIMIT:
-		ret = mt6360_charger_set_mivr(mci, val);
+	case POWER_SUPPLY_PROP_CHARGE_TERM_CURRENT:
+		ret = mt6360_rp4_set_property(mci, psp, val->intval);
 		break;
 	case POWER_SUPPLY_PROP_PRECHARGE_CURRENT:
 		ret = mt6360_charger_set_iprechg(mci, val);
-		break;
-	case POWER_SUPPLY_PROP_CHARGE_TERM_CURRENT:
-		ret = mt6360_charger_set_ieoc(mci, val);
 		break;
 	default:
 		ret = -EINVAL;
@@ -536,7 +737,6 @@ static int mt6360_charger_property_is_writeable(struct power_supply *psy,
 	case POWER_SUPPLY_PROP_CONSTANT_CHARGE_CURRENT:
 	case POWER_SUPPLY_PROP_CONSTANT_CHARGE_VOLTAGE:
 	case POWER_SUPPLY_PROP_INPUT_CURRENT_LIMIT:
-	case POWER_SUPPLY_PROP_INPUT_VOLTAGE_LIMIT:
 	case POWER_SUPPLY_PROP_PRECHARGE_CURRENT:
 	case POWER_SUPPLY_PROP_CHARGE_TERM_CURRENT:
 		return 1;
@@ -667,6 +867,7 @@ static void mt6360_handle_chrdet_ext_evt(struct mt6360_chg_info *mci)
 	}
 	mci->pwr_rdy = pwr_rdy;
 	dev_dbg(mci->dev, "Received vbus interrupt, pwr_rdy = %d\n", pwr_rdy);
+	schedule_work(&mci->rp4_work);	/* rp4pro local */
 	if (!pwr_rdy) {
 		mci->psy_usb_type = POWER_SUPPLY_USB_TYPE_UNKNOWN;
 		power_supply_changed(mci->psy);
@@ -789,6 +990,13 @@ static int mt6360_charger_probe(struct platform_device *pdev)
 	mci->dev = &pdev->dev;
 	mci->vinovp = 6500000;
 	mutex_init(&mci->chgdet_lock);
+	mutex_init(&mci->rp4_lock);
+	/* rp4pro local: conservative until mt6360_rp4_init() read the battery */
+	mci->ichg_max = mci->ichg_set = MT6360_RP4_ICHG_DEFAULT;
+	mci->cv_max = mci->cv_set = MT6360_RP4_CV_CAP;
+	mci->ieoc_bat = mci->ieoc_set = MT6360_RP4_IEOC_DEFAULT;
+	mci->aicr_src = MT6360_RP4_AICR_DEFAULT;
+	mci->aicr_user = MT6360_RP4_AICR_CAP;
 	platform_set_drvdata(pdev, mci);
 	ret = devm_work_autocancel(&pdev->dev, &mci->chrdet_work, mt6360_chrdet_work);
 	if (ret)
@@ -816,6 +1024,9 @@ static int mt6360_charger_probe(struct platform_device *pdev)
 		return dev_err_probe(&pdev->dev, PTR_ERR(mci->psy),
 				     "Failed to register power supply dev\n");
 
+	ret = mt6360_rp4_init(mci);
+	if (ret)
+		return dev_err_probe(&pdev->dev, ret, "rp4pro: limits not set up\n");
 
 	ret = mt6360_chg_irq_register(pdev);
 	if (ret)
