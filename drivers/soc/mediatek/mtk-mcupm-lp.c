@@ -25,8 +25,21 @@
  * through the device tree (linux,cpuidle-default-off), which keeps them out
  * of runtime idle AND s2idle (a QoS request would not hold s2idle back), and
  * this driver enables cpuoff, clusteroff and mcusysoff on every CPU once the
- * same two conditions hold.  The "s2idle" state (SPM suspend) is not touched:
- * it stays disabled until user space enables it, as before.
+ * same two conditions hold.
+ *
+ * The "s2idle" state (state 4, PSCI 0x1010100 = SPM suspend in TF-A) is the
+ * suspend-to-idle default from then on, for suspend-to-idle ONLY: it stays
+ * disabled for runtime idle (it was never tested there; only around
+ * suspend-to-idle, research/suspend.md Z18, Z22 and the 1 h drain of image
+ * 28), and the platform s2idle ops below clear its user-disable bit as the
+ * last step before the s2idle loop (prepare_late, after the noirq suspend of
+ * the devices) and set it again as the first step after it (restore_early).
+ * Suspend-to-idle uses the deepest enabled state with ->enter_s2idle, so it
+ * then sleeps in state 4 on every CPU without any user space step.  Only
+ * CPUs whose state 4 was disabled by user (the device tree default) are
+ * touched and restored; a state 4 enabled from user space stays enabled.
+ * Before the gate (first 60 s, or MCUPM not ready) state 4 is never enabled:
+ * without the handshake an SPM suspend does not wake (Z8, Z19).
  *
  * Parameters (built in: mtk_mcupm_lp.<name>):
  *   handshake=0  never write the mailbox (MCUPM stays in INIT, so the gate
@@ -34,13 +47,19 @@
  *                states stay as the device tree left them)
  *   deep_idle=0  leave the idle states disabled (image 27z behaviour); can
  *                also be written in /sys/module/mtk_mcupm_lp/parameters
- *                before the gate opens (60 s after boot)
+ *                before the gate opens (60 s after boot); also keeps the
+ *                s2idle state out of suspend-to-idle
+ *   s2idle_spm=0 suspend-to-idle leaves the s2idle state as user space set
+ *                it (image 28 behaviour: state 3 unless enabled by hand);
+ *                writable at any time
  * research/suspend.md S23, S24, Z7, Z15-Z21.
  */
 
 #define pr_fmt(fmt) "rp4pro-mcupm: " fmt
 
+#include <linux/acpi.h>
 #include <linux/cpu.h>
+#include <linux/cpumask.h>
 #include <linux/cpuidle.h>
 #include <linux/delay.h>
 #include <linux/init.h>
@@ -51,6 +70,7 @@
 #include <linux/of.h>
 #include <linux/of_address.h>
 #include <linux/string.h>
+#include <linux/suspend.h>
 #include <linux/timekeeping.h>
 
 #define MBOX3_PHYS		0x1031fec0
@@ -83,7 +103,16 @@ static bool deep_idle = true;
 module_param(deep_idle, bool, 0644);
 MODULE_PARM_DESC(deep_idle, "enable cpuoff/clusteroff/mcusysoff once MCUPM is ready and uptime > 60 s (default 1)");
 
+static bool s2idle_spm = true;
+module_param(s2idle_spm, bool, 0644);
+MODULE_PARM_DESC(s2idle_spm, "suspend-to-idle uses the s2idle (SPM) state once the CPU-off states are on (default 1)");
+
 static void __iomem *mbox3;
+
+/* set once the gate enabled the CPU-off states: MCUPM ready, deep_idle=1 */
+static bool spm_ok;
+/* CPUs whose s2idle state prepare_late enabled for the current suspend */
+static struct cpumask spm_cleared;
 
 static u32 slot_rd(unsigned int slot)
 {
@@ -208,8 +237,85 @@ static int mcupm_lp_thread(void *unused)
 		return 0;
 	}
 	enable_deep_states();
+	WRITE_ONCE(spm_ok, true);
+	pr_info("s2idle: suspend-to-idle uses the s2idle (SPM) state from now on, runtime idle does not (s2idle_spm=%d)\n",
+		READ_ONCE(s2idle_spm));
 	return 0;
 }
+
+static int s2idle_state_index(struct cpuidle_driver *drv)
+{
+	int i;
+
+	for (i = 1; i < drv->state_count; i++)
+		if (!strcmp(drv->states[i].name, "s2idle") &&
+		    drv->states[i].enter_s2idle)
+			return i;
+	return -1;
+}
+
+/*
+ * Last step before the s2idle loop (after the noirq suspend of the devices):
+ * enable the s2idle state where the user-disable bit (device tree default)
+ * holds it off.  The writes are plain, as the sysfs "disable" file does them.
+ */
+static int mcupm_lp_s2idle_prepare_late(void)
+{
+	unsigned int cpu, n = 0;
+	int i;
+
+	cpumask_clear(&spm_cleared);
+	if (!READ_ONCE(spm_ok) || !READ_ONCE(s2idle_spm))
+		return 0;
+	for_each_possible_cpu(cpu) {
+		struct cpuidle_device *dev = per_cpu(cpuidle_devices, cpu);
+		struct cpuidle_driver *drv = cpuidle_get_cpu_driver(dev);
+
+		if (!dev || !drv)
+			continue;
+		i = s2idle_state_index(drv);
+		if (i < 0 ||
+		    !(dev->states_usage[i].disable & CPUIDLE_STATE_DISABLED_BY_USER))
+			continue;
+		dev->states_usage[i].disable &= ~CPUIDLE_STATE_DISABLED_BY_USER;
+		cpumask_set_cpu(cpu, &spm_cleared);
+		n++;
+	}
+	/* before s2idle_enter() wakes the CPUs into the s2idle path */
+	smp_mb();
+	if (n)
+		pr_info("s2idle: s2idle state enabled for this suspend on %u CPUs\n", n);
+	return 0;
+}
+
+/* First step after the s2idle loop: put back what prepare_late changed. */
+static void mcupm_lp_s2idle_restore_early(void)
+{
+	unsigned int cpu, n = 0;
+	int i;
+
+	for_each_cpu(cpu, &spm_cleared) {
+		struct cpuidle_device *dev = per_cpu(cpuidle_devices, cpu);
+		struct cpuidle_driver *drv = cpuidle_get_cpu_driver(dev);
+
+		if (!dev || !drv)
+			continue;
+		i = s2idle_state_index(drv);
+		if (i < 0)
+			continue;
+		dev->states_usage[i].disable |= CPUIDLE_STATE_DISABLED_BY_USER;
+		n++;
+	}
+	cpumask_clear(&spm_cleared);
+	smp_mb();
+	if (n)
+		pr_info("s2idle: s2idle state disabled again on %u CPUs\n", n);
+}
+
+static const struct platform_s2idle_ops mcupm_lp_s2idle_ops = {
+	.prepare_late = mcupm_lp_s2idle_prepare_late,
+	.restore_early = mcupm_lp_s2idle_restore_early,
+};
 
 static int __init mcupm_lp_init(void)
 {
@@ -240,6 +346,14 @@ static int __init mcupm_lp_init(void)
 		iounmap(mbox3);
 		return PTR_ERR(t);
 	}
+	/*
+	 * The s2idle ops slot is global; only ACPI fills it otherwise, and
+	 * this DT boot has ACPI disabled.  Never take it from ACPI.
+	 */
+	if (acpi_disabled)
+		s2idle_set_ops(&mcupm_lp_s2idle_ops);
+	else
+		pr_warn("ACPI enabled: s2idle ops not registered\n");
 	return 0;
 }
 late_initcall(mcupm_lp_init);
