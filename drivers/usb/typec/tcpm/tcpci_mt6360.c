@@ -56,6 +56,7 @@ struct mt6360_tcpc_info {
 	bool vbus_on;
 	bool irq_ready;
 	int irq;
+	unsigned int rp4_events;	/* rp4pro 38u: diagnostic dumps so far */
 };
 
 static inline int mt6360_tcpc_write16(struct regmap *regmap,
@@ -245,9 +246,66 @@ static int mt6360_tcpc_set_vbus(struct tcpci *tcpci, struct tcpci_data *tdata,
 	return 0;
 }
 
+/*
+ * rp4pro (38u, diagnostic, reads only): the USB-C loop with a monitor as the
+ * source.  Each cycle tcpci_irq() finds TCPC_POWER_STATUS_MASK = 0xff, takes
+ * it for a TCPC reset and calls tcpm_tcpc_reset() (port reset = detach).  The
+ * 34dp3 log in mt6360_tcpc_init() comes too late to say why: tcpci_init()
+ * has cleared FAULT_STATUS by then.  Here, before tcpci_irq() touches
+ * anything, the TCPC is read once per such event (and once at probe as the
+ * baseline): ALERT, FAULT_STATUS (bit 7 = "all registers reset to default"),
+ * POWER_STATUS, CC_STATUS, the standard block 0x10-0x2f, the vendor block
+ * 0x80-0xff and the MT6360 PMU charger event / status registers
+ * 0x3d0-0x3ef (through the shared MT6360 regmap).  Nothing is written.
+ */
+static void mt6360_rp4_dump(struct mt6360_tcpc_info *mti, const char *why,
+			    unsigned int alert)
+{
+	struct regmap *regmap = mti->tdata.regmap;
+	u8 std[32], ven[128], pmu[32];
+	int rs, rv, rp;
+
+	rs = regmap_raw_read(regmap, TCPC_ALERT, std, sizeof(std));
+	rv = regmap_raw_read(regmap, 0x80, ven, sizeof(ven));
+	rp = regmap_raw_read(regmap, 0x3d0, pmu, sizeof(pmu));
+
+	mti->rp4_events++;
+	dev_info(mti->dev, "rp4pro: TCPC %s #%u: ALERT %04x PS_MASK %02x FAULT_STATUS %02x POWER_STATUS %02x CC_STATUS %02x (read %d/%d/%d)\n",
+		 why, mti->rp4_events, alert, rs ? 0 : std[4], rs ? 0 : std[15],
+		 rs ? 0 : std[14], rs ? 0 : std[13], rs, rv, rp);
+	if (!rs)
+		dev_info(mti->dev, "rp4pro: TCPC #%u 10-2f %32ph\n", mti->rp4_events, std);
+	if (!rv) {
+		dev_info(mti->dev, "rp4pro: TCPC #%u 80-bf %64ph\n", mti->rp4_events, ven);
+		dev_info(mti->dev, "rp4pro: TCPC #%u c0-ff %64ph\n", mti->rp4_events, ven + 64);
+	}
+	if (!rp)
+		dev_info(mti->dev, "rp4pro: PMU #%u 3d0-3ef %32ph\n", mti->rp4_events, pmu);
+}
+
+static void mt6360_rp4_check(struct mt6360_tcpc_info *mti)
+{
+	struct regmap *regmap = mti->tdata.regmap;
+	unsigned int psm;
+	u8 a[2];
+	u16 alert;
+
+	if (regmap_raw_read(regmap, TCPC_ALERT, a, sizeof(a)))
+		return;
+	alert = a[0] | a[1] << 8;
+	if (!(alert & (TCPC_ALERT_POWER_STATUS | TCPC_ALERT_FAULT)))
+		return;
+	if (regmap_read(regmap, TCPC_POWER_STATUS_MASK, &psm))
+		return;
+	if (psm == 0xff || (alert & TCPC_ALERT_FAULT))
+		mt6360_rp4_dump(mti, psm == 0xff ? "reset seen" : "fault alert", alert);
+}
+
 static irqreturn_t mt6360_irq(int irq, void *dev_id)
 {
 	struct mt6360_tcpc_info *mti = dev_id;
+
+	mt6360_rp4_check(mti);
 
 	return tcpci_irq(mti->tcpci);
 }
@@ -341,6 +399,7 @@ static int mt6360_tcpc_probe(struct platform_device *pdev)
 	}
 	dev_info(mti->dev, "alert mask 0x%04x (power status on)\n",
 		 (unsigned int)MT6360_ALERT_MASK);
+	mt6360_rp4_dump(mti, "baseline", 0);
 
 	device_init_wakeup(&pdev->dev, true);
 	platform_set_drvdata(pdev, mti);
