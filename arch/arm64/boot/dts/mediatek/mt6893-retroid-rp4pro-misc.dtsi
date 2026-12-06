@@ -29,6 +29,10 @@
 		voltage-min-design-microvolt = <3400000>;
 		voltage-max-design-microvolt = <4350000>;
 		constant-charge-voltage-max-microvolt = <4350000>;
+		/* stock MT6360 run-time ICHG and IEOC (charging.md s1.2): the
+		 * mt6360_charger limits (image 37c) */
+		constant-charge-current-max-microamp = <1500000>;
+		charge-term-current-microamp = <150000>;
 		ocv-capacity-celsius = <25>;
 		ocv-capacity-table-0 = <4333000 100>, <4210000 95>, <4152000 90>,
 				       <4098000 85>, <4046000 80>, <4000000 75>,

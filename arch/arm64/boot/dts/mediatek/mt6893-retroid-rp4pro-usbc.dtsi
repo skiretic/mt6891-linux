@@ -62,6 +62,15 @@
 		compatible = "mediatek,mt6360-chg";
 		/* driver default, stated: only 5 V is ever requested (sink-pdos) */
 		richtek,vinovp-microvolt = <6500000>;
+		/*
+		 * Charge limits (image 37c, rp4pro-local mt6360_charger): ICHG /
+		 * CV / IEOC from the battery node, at most 1.5 A / 4.35 V; AICR
+		 * from the TCPM source supply of the tcpc node, at most 1.5 A,
+		 * 500 mA without a contract.  Not "power-supplies": that would
+		 * make the charger wait for TCPM, which waits for otg_vbus.
+		 */
+		monitored-battery = <&rp4_battery>;
+		retroid,tcpm-psy = <&mt6360_tcpc>;
 
 		otg_vbus: usb-otg-vbus-regulator {
 			regulator-name = "usb-otg-vbus";
@@ -70,7 +79,7 @@
 		};
 	};
 
-	tcpc {
+	mt6360_tcpc: tcpc {
 		compatible = "mediatek,mt6360-tcpc";
 		interrupts-extended = <&pio 25 IRQ_TYPE_LEVEL_LOW>;
 		interrupt-names = "PD_IRQB";
