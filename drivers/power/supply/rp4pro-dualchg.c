@@ -19,7 +19,8 @@
  *   (7 h), I2C watchdog 40 s, kicked by every poll (10 s).
  * BULK needs all of these, read every poll:
  *   - the TCPM source supply ("retroid,tcpm-psy") online with a fixed
- *     5 V contract (PPS / AVS / anything but 4.5-5.5 V: no);
+ *     5 V or (PD 9 V) 9 V contract (PPS / AVS / anything but 4.5-5.5 V or
+ *     8.5-9.5 V: no), and at 9 V the 9 V contract still allowed (below);
  *   - input budget: SGM IINDPM + MT6360 AICR <= min(contract current,
  *     2000 mA), with the MT6360 AICR taken as the larger of its register
  *     and what 37c may still raise it to (min(contract, 1500 mA)); so a
@@ -50,6 +51,28 @@
  * and switches it off again if it is.  Suspend: the SGM is switched off in
  * the PM notifier (before tasks freeze), the MT6360 keeps charging alone.
  *
+ * PD 9 V (rp4pro-pd): the sink PDOs of the DT offer 5 V and 9 V (stock's
+ * 9 V 2 A), and this driver decides whether the 9 V one may be used; the
+ * port driver (tcpci_mt6360) registers a hook for that
+ * (linux/power/rp4pro-dualchg.h, TCPM tcpm_rp4pro_sink_5v_only()).  9 V is
+ * allowed once this driver runs, and falls back to 5 V (a new PD
+ * negotiation) for the rest of the session on any fault:
+ *   - this driver in FAULT or LOCKOUT (any SGM fault, I2C error, ...);
+ *   - battery voltage above 4.36 V;
+ *   - a contract above 5.5 V that is not a fixed 8.5..9.5 V one;
+ *   - at 9 V: board temperature unreadable or above 50 C; the MT6360 not
+ *     following the contract for 10 s (no input seen, charge fault, AICR
+ *     above the contract current, MIVR not raised to about 7.8 V);
+ *   - a 9 V contract ending by itself within 60 s twice in 10 minutes
+ *     (hard resets, a source that cannot hold 9 V).
+ * The session ends when no source is seen for 30 s; 9 V is then allowed
+ * again.  Three fallbacks for a fault within an hour: no 9 V until reboot
+ * or until rp4pro_dualchg.pd_9v is written.  pd_9v=N: 5 V only.  The hook is
+ * told 5 V only at shutdown / reboot / remove too.  With the sink at 9 V the
+ * SGM runs with exactly the same limits as at 5 V (input currents of both
+ * chips summed against the contract current: both see the same VBUS; the
+ * SGM41513 is rated 3.9-13.5 V and stock ran it at 9 V on this unit).
+ *
  * Every transition is logged (rate limited); the state is readable from
  * /sys/bus/platform/devices/dual-charger/state (one line, read-only).  Module
  * parameter rp4pro_dualchg.enable (default Y): N switches the SGM off and
@@ -67,6 +90,7 @@
 #include <linux/of.h>
 #include <linux/platform_device.h>
 #include <linux/pm.h>
+#include <linux/power/rp4pro-dualchg.h>
 #include <linux/power/rp4pro-sgm41513.h>
 #include <linux/power_supply.h>
 #include <linux/property.h>
@@ -88,6 +112,8 @@
 #define DC_MT_AICR_CAP_UA	1500000	/* 37c: the MT6360 follows min(contract, this) */
 #define DC_VBUS_MIN_UV		4500000
 #define DC_VBUS_MAX_UV		5500000
+#define DC_VBUS9_MIN_UV		8500000	/* PD 9 V: the only other fixed contract */
+#define DC_VBUS9_MAX_UV		9500000
 #define DC_TCPM_FIXED_ONLINE	1	/* tcpm.c TCPM_PSY_FIXED_ONLINE */
 /* battery voltage */
 #define DC_VBAT_MIN_UV		3400000
@@ -114,6 +140,17 @@
 #define DC_R09_NTC_FAULT	0x07
 #define DC_R09_NTC_COLD		5
 #define DC_R09_NTC_HOT		6
+/* PD 9 V fallback */
+#define DC_HV_VBAT_MAX_UV	4360000	/* battery above this: no 9 V */
+#define DC_HV_TEMP_MAX_MC	50000	/* board above this: no 9 V */
+#define DC_HV_SETTLED_UA	500000	/* above TCPM's sink standby current */
+#define DC_HV_MIVR_MIN_UV	7500000	/* the MT6360 sets 7.8 V on a settled 9 V contract */
+#define DC_HV_BAD_MS		10000	/* MT6360 not following 9 V this long = fault */
+#define DC_HV_SHORT_MS		60000	/* a 9 V contract ending by itself this soon ... */
+#define DC_HV_SHORT_MAX		2	/* ... this often within DC_FAULT_WINDOW_MS = fault */
+#define DC_HV_GONE_MS		30000	/* no source this long = unplugged, new session */
+#define DC_HV_LOCK_MAX		3	/* fallbacks for a fault within ... */
+#define DC_HV_LOCK_WINDOW_MS	3600000	/* ... an hour: no 9 V until reboot / pd_9v write */
 
 enum dc_state {
 	DC_OFF,		/* no source */
@@ -133,9 +170,10 @@ static const char * const dc_state_name[] = {
 };
 
 struct dc_in {
-	bool tcpm_ok, mt_ok, vbat_ok, temp_ok, st_ok, lim_ok;
+	bool tcpm_ok, mt_ok, vbat_ok, temp_ok, st_ok, lim_ok, mt_online_ok;
 	int tcpm_online, tcpm_ua, tcpm_uv;
 	int mt_aicr_ua, mt_ichg_ua;
+	int mt_online, mt_status, mt_status_ret, mt_mivr_uv;
 	int vbat_uv, temp_mc;
 	int sgm_ichg_ua, sgm_vreg_uv, sgm_iindpm_ua;
 	struct rp4pro_sgm41513_status st;
@@ -160,10 +198,26 @@ struct rp4pro_dualchg {
 	bool temp_out, safe_pending, suspended, stopped;
 	u8 reg09;
 	struct dc_in in;
+	/* PD 9 V */
+	bool hv_allow, hv_block, hv_lock, hv_on, hv_bad, gone;
+	const char *hv_reason;
+	unsigned long hv_on_t, hv_bad_t, gone_t;
+	unsigned long hv_short_t[DC_HV_SHORT_MAX], hv_fall_t[DC_HV_LOCK_MAX];
+	unsigned int hv_short_idx, hv_shorts, hv_fall_idx, hv_falls, hv_falls_total;
+	int pd_ret;
 };
 
 static bool dc_enable = true;
+static bool dc_pd_9v = true;
+static bool dc_pd_reset;			/* pd_9v written: lock and counters cleared */
 static struct rp4pro_dualchg *dc_global;	/* one instance (param hook) */
+
+/* the port driver's 5 V hook; registered independently of this driver's probe */
+static DEFINE_MUTEX(dc_pd_lock);
+static struct fwnode_handle *dc_pd_node;
+static rp4pro_dualchg_pd_fn dc_pd_fn;
+static void *dc_pd_ctx;
+static bool dc_pd_only5v = true;		/* until this driver allows 9 V */
 
 /* ---- logging */
 
@@ -223,10 +277,16 @@ static void dc_read(struct rp4pro_dualchg *dc)
 		power_supply_put(psy);
 	}
 
+	in->mt_status_ret = -ENODEV;
+	in->mt_mivr_uv = -1;
 	psy = power_supply_get_by_reference(dev_fwnode(dc->dev), "retroid,charger");
 	if (!IS_ERR_OR_NULL(psy)) {
 		in->mt_ok = !dc_psy_int(psy, POWER_SUPPLY_PROP_INPUT_CURRENT_LIMIT, &in->mt_aicr_ua) &&
 			    !dc_psy_int(psy, POWER_SUPPLY_PROP_CONSTANT_CHARGE_CURRENT, &in->mt_ichg_ua);
+		in->mt_online_ok = !dc_psy_int(psy, POWER_SUPPLY_PROP_ONLINE, &in->mt_online);
+		in->mt_status_ret = dc_psy_int(psy, POWER_SUPPLY_PROP_STATUS, &in->mt_status);
+		if (dc_psy_int(psy, POWER_SUPPLY_PROP_INPUT_VOLTAGE_LIMIT, &in->mt_mivr_uv))
+			in->mt_mivr_uv = -1;
 		power_supply_put(psy);
 	}
 
@@ -252,6 +312,22 @@ static bool dc_source_present(struct dc_in *in)
 	return (in->tcpm_ok && in->tcpm_online > 0) || (in->st_ok && in->st.vbus_good);
 }
 
+static bool dc_is_5v(int uv)
+{
+	return uv >= DC_VBUS_MIN_UV && uv <= DC_VBUS_MAX_UV;
+}
+
+static bool dc_is_9v(int uv)
+{
+	return uv >= DC_VBUS9_MIN_UV && uv <= DC_VBUS9_MAX_UV;
+}
+
+/* any source contract above 5 V (fixed or not) */
+static bool dc_hv(struct dc_in *in)
+{
+	return in->tcpm_ok && in->tcpm_online > 0 && in->tcpm_uv > DC_VBUS_MAX_UV;
+}
+
 static const char dc_vbat_high[] = "vbat_high";
 
 /*
@@ -271,8 +347,10 @@ static const char *dc_block(struct rp4pro_dualchg *dc, bool start)
 		return "no_tcpm";
 	if (in->tcpm_online != DC_TCPM_FIXED_ONLINE)
 		return in->tcpm_online ? "not_fixed_pdo" : "no_source";
-	if (in->tcpm_uv < DC_VBUS_MIN_UV || in->tcpm_uv > DC_VBUS_MAX_UV)
-		return "not_5v";
+	if (!dc_is_5v(in->tcpm_uv) && !dc_is_9v(in->tcpm_uv))
+		return "voltage";
+	if (dc_is_9v(in->tcpm_uv) && !dc->hv_allow)
+		return "hv_fallback";
 	if (!in->mt_ok)
 		return "no_mt6360";
 	budget = min(in->tcpm_ua, DC_INPUT_TOTAL_UA);
@@ -541,6 +619,175 @@ static void dc_step_idle(struct rp4pro_dualchg *dc)
 		dc_start(dc);
 }
 
+/* ---- PD 9 V: the decision handed to the port driver's hook */
+
+int rp4pro_dualchg_register_pd(struct fwnode_handle *port_node,
+			       rp4pro_dualchg_pd_fn fn, void *ctx)
+{
+	if (!port_node || !fn)
+		return -EINVAL;
+	mutex_lock(&dc_pd_lock);
+	dc_pd_node = port_node;
+	dc_pd_fn = fn;
+	dc_pd_ctx = ctx;
+	fn(ctx, dc_pd_only5v);	/* before the port's first negotiation */
+	mutex_unlock(&dc_pd_lock);
+	return 0;
+}
+EXPORT_SYMBOL_GPL(rp4pro_dualchg_register_pd);
+
+void rp4pro_dualchg_unregister_pd(void *ctx)
+{
+	mutex_lock(&dc_pd_lock);
+	if (dc_pd_ctx == ctx) {
+		dc_pd_fn = NULL;
+		dc_pd_ctx = NULL;
+		dc_pd_node = NULL;
+	}
+	mutex_unlock(&dc_pd_lock);
+}
+EXPORT_SYMBOL_GPL(rp4pro_dualchg_unregister_pd);
+
+/* every poll: the hook acts on a change, or retries a 5 V fallback still at 9 V */
+static int dc_pd_apply(struct rp4pro_dualchg *dc, bool only5v)
+{
+	int ret = -ENODEV;
+
+	mutex_lock(&dc_pd_lock);
+	dc_pd_only5v = only5v;
+	if (dc_pd_fn && dc_pd_node == dc->tcpm_node)
+		ret = dc_pd_fn(dc_pd_ctx, only5v);
+	mutex_unlock(&dc_pd_lock);
+	return ret;
+}
+
+/* stop using 9 V for this session; fault = counts towards the lock */
+static void dc_hv_off(struct rp4pro_dualchg *dc, const char *why, bool fault)
+{
+	unsigned long now = jiffies, oldest;
+
+	if (dc->hv_block)
+		return;
+	dc->hv_block = true;
+	dc->hv_reason = why;
+	if (fault) {
+		dc->hv_falls_total++;
+		dc->hv_fall_t[dc->hv_fall_idx] = now;
+		dc->hv_fall_idx = (dc->hv_fall_idx + 1) % DC_HV_LOCK_MAX;
+		oldest = dc->hv_fall_t[dc->hv_fall_idx];
+		if (dc->hv_falls < DC_HV_LOCK_MAX)
+			dc->hv_falls++;
+		if (dc->hv_falls >= DC_HV_LOCK_MAX &&
+		    time_before_eq(now, oldest + msecs_to_jiffies(DC_HV_LOCK_WINDOW_MS)))
+			dc->hv_lock = true;
+	}
+	dc_log(dc, "PD 9 V fallback (%s)%s: source %d/%d uA/%d uV mt6360 online %d mivr %d uV vbat %d uV temp %d mC state %s",
+	       why, dc->hv_lock ? ", no 9 V until reboot or a pd_9v write" : "",
+	       dc->in.tcpm_ok ? dc->in.tcpm_online : -1, dc->in.tcpm_ua, dc->in.tcpm_uv,
+	       dc->in.mt_online_ok ? dc->in.mt_online : -1, dc->in.mt_mivr_uv,
+	       dc->in.vbat_ok ? dc->in.vbat_uv : -1, dc->in.temp_ok ? dc->in.temp_mc : -1,
+	       dc_state_name[dc->state]);
+}
+
+/* the MT6360 on a 9 V contract: NULL if it follows, else what is wrong */
+static const char *dc_hv_mt6360(struct dc_in *in)
+{
+	if (!in->mt_online_ok || in->mt_online <= 0)
+		return "hv_mt6360_no_input";
+	if (in->mt_status_ret)
+		return "hv_mt6360_fault";
+	if (!in->mt_ok || in->mt_aicr_ua > in->tcpm_ua)
+		return "hv_mt6360_aicr";
+	if (in->tcpm_ua > DC_HV_SETTLED_UA && in->mt_mivr_uv < DC_HV_MIVR_MIN_UV)
+		return "hv_mt6360_mivr";
+	return NULL;
+}
+
+/* once per poll, after the SGM step, on the inputs that step read */
+static void dc_pd_step(struct rp4pro_dualchg *dc)
+{
+	struct dc_in *in = &dc->in;
+	unsigned long now = jiffies, oldest;
+	bool hv = dc_hv(in), present, allow;
+	const char *bad;
+
+	if (xchg(&dc_pd_reset, false)) {
+		dc->hv_lock = false;
+		dc->hv_block = false;
+		dc->hv_falls = dc->hv_shorts = 0;
+	}
+
+	/* no source for DC_HV_GONE_MS (hard resets are far shorter) = new session */
+	present = dc_source_present(in) || (in->mt_online_ok && in->mt_online > 0);
+	if (present) {
+		dc->gone = false;
+	} else if (!dc->gone) {
+		dc->gone = true;
+		dc->gone_t = now;
+	} else if (time_after_eq(now, dc->gone_t + msecs_to_jiffies(DC_HV_GONE_MS)) &&
+		   (dc->hv_block || dc->hv_shorts)) {
+		if (dc->hv_block)
+			dc_log(dc, "PD 9 V: source gone, fallback (%s) ends%s", dc->hv_reason,
+			       dc->hv_lock ? " (still locked)" : "");
+		dc->hv_block = false;
+		dc->hv_shorts = 0;
+	}
+
+	/* faults, whatever the contract */
+	if (present && (dc->state == DC_FAULT || dc->state == DC_LOCKOUT))
+		dc_hv_off(dc, "charger_fault", hv);
+	if (in->vbat_ok && in->vbat_uv > DC_HV_VBAT_MAX_UV)
+		dc_hv_off(dc, "vbat_high", hv);
+
+	if (hv) {
+		if (in->tcpm_online != DC_TCPM_FIXED_ONLINE || !dc_is_9v(in->tcpm_uv))
+			dc_hv_off(dc, "hv_contract", true);
+		else if (!in->temp_ok)
+			dc_hv_off(dc, "hv_no_temp", true);
+		else if (in->temp_mc > DC_HV_TEMP_MAX_MC)
+			dc_hv_off(dc, "hv_temp", true);
+		bad = dc_hv_mt6360(in);
+		if (!bad) {
+			dc->hv_bad = false;
+		} else if (!dc->hv_bad) {
+			dc->hv_bad = true;
+			dc->hv_bad_t = now;
+		} else if (time_after_eq(now, dc->hv_bad_t + msecs_to_jiffies(DC_HV_BAD_MS))) {
+			dc_hv_off(dc, bad, true);
+		}
+		if (!dc->hv_on) {
+			dc->hv_on = true;
+			dc->hv_on_t = now;
+		}
+	} else {
+		dc->hv_bad = false;
+		/* a 9 V contract that ended by itself (not our fallback) within a minute */
+		if (dc->hv_on && dc->hv_allow &&
+		    time_before(now, dc->hv_on_t + msecs_to_jiffies(DC_HV_SHORT_MS))) {
+			dc->hv_short_t[dc->hv_short_idx] = now;
+			dc->hv_short_idx = (dc->hv_short_idx + 1) % DC_HV_SHORT_MAX;
+			oldest = dc->hv_short_t[dc->hv_short_idx];
+			if (dc->hv_shorts < DC_HV_SHORT_MAX)
+				dc->hv_shorts++;
+			if (dc->hv_shorts >= DC_HV_SHORT_MAX &&
+			    time_before_eq(now, oldest + msecs_to_jiffies(DC_FAULT_WINDOW_MS)))
+				dc_hv_off(dc, "hv_unstable", true);
+		}
+		dc->hv_on = false;
+	}
+
+	allow = READ_ONCE(dc_pd_9v) && !dc->hv_block && !dc->hv_lock;
+	if (allow != dc->hv_allow) {
+		dc_log(dc, "PD 9 V %s (%s)", allow ? "allowed" : "not allowed",
+		       allow ? "ok" : !READ_ONCE(dc_pd_9v) ? "pd_9v=N" :
+		       dc->hv_block ? dc->hv_reason : "locked");
+		dc->hv_allow = allow;
+	}
+	if (!allow && hv && dc->state == DC_BULK)
+		dc_leave(dc, DC_WAIT, "hv_fallback");
+	dc->pd_ret = dc_pd_apply(dc, !allow);
+}
+
 static void dc_work(struct work_struct *work)
 {
 	struct rp4pro_dualchg *dc = container_of(to_delayed_work(work),
@@ -556,6 +803,7 @@ static void dc_work(struct work_struct *work)
 		dc_step_bulk(dc);
 	else
 		dc_step_idle(dc);
+	dc_pd_step(dc);
 	queue_delayed_work(system_wq, &dc->work, msecs_to_jiffies(DC_POLL_MS));
 	mutex_unlock(&dc->lock);
 }
@@ -573,6 +821,9 @@ static void dc_stop(struct rp4pro_dualchg *dc, const char *why)
 	if (!dc->stopped) {
 		WRITE_ONCE(dc->stopped, true);
 		dc_leave(dc, DC_STOPPED, why);
+		/* PD 9 V: nobody watches any more, back to 5 V */
+		dc->hv_allow = false;
+		dc->pd_ret = dc_pd_apply(dc, true);
 	}
 	mutex_unlock(&dc->lock);
 	cancel_delayed_work_sync(&dc->work);
@@ -672,6 +923,26 @@ static const struct kernel_param_ops dc_enable_ops = {
 module_param_cb(enable, &dc_enable_ops, &dc_enable, 0644);
 MODULE_PARM_DESC(enable, "Let the SGM41513 charge in the bulk phase (default Y); N switches it off");
 
+/* PD 9 V: N = sink 5 V only now; any write also clears the fallback lock */
+static int dc_pd_9v_set(const char *val, const struct kernel_param *kp)
+{
+	int ret = param_set_bool(val, kp);
+
+	if (!ret) {
+		WRITE_ONCE(dc_pd_reset, true);
+		if (dc_global)
+			dc_kick_work(dc_global);
+	}
+	return ret;
+}
+
+static const struct kernel_param_ops dc_pd_9v_ops = {
+	.set = dc_pd_9v_set,
+	.get = param_get_bool,
+};
+module_param_cb(pd_9v, &dc_pd_9v_ops, &dc_pd_9v, 0644);
+MODULE_PARM_DESC(pd_9v, "Let the USB-C sink use the 9 V PDO (default Y); N = 5 V only; a write clears the fallback lock");
+
 /* ---- read-only state, one line */
 
 static ssize_t state_show(struct device *dev, struct device_attribute *attr, char *buf)
@@ -681,7 +952,7 @@ static ssize_t state_show(struct device *dev, struct device_attribute *attr, cha
 	ssize_t n;
 
 	mutex_lock(&dc->lock);
-	n = sysfs_emit(buf, "state=%s reason=%s for_s=%u enable=%d vbat_uv=%d temp_mc=%d tcpm_online=%d tcpm_ua=%d tcpm_uv=%d mt_aicr_ua=%d mt_ichg_ua=%d sgm_en=%d sgm_stat=%u sgm_pg=%d sgm_vbus=%d sgm_therm=%d sgm_ichg_ua=%d sgm_vreg_uv=%d sgm_iindpm_ua=%d reg01=%02x reg08=%02x reg09=%02x kicks=%u polls=%u transitions=%u faults=%u faults_total=%u safe_pending=%d\n",
+	n = sysfs_emit(buf, "state=%s reason=%s for_s=%u enable=%d vbat_uv=%d temp_mc=%d tcpm_online=%d tcpm_ua=%d tcpm_uv=%d mt_aicr_ua=%d mt_ichg_ua=%d sgm_en=%d sgm_stat=%u sgm_pg=%d sgm_vbus=%d sgm_therm=%d sgm_ichg_ua=%d sgm_vreg_uv=%d sgm_iindpm_ua=%d reg01=%02x reg08=%02x reg09=%02x kicks=%u polls=%u transitions=%u faults=%u faults_total=%u safe_pending=%d pd_9v=%d hv_allow=%d hv_block=%d hv_lock=%d hv_reason=%s hv_falls_total=%u pd_hook=%d mt_online=%d mt_mivr_uv=%d\n",
 		       dc_state_name[dc->state], dc->reason,
 		       jiffies_to_msecs(jiffies - dc->since) / 1000, READ_ONCE(dc_enable),
 		       in->vbat_ok ? in->vbat_uv : -1, in->temp_ok ? in->temp_mc : -1,
@@ -692,7 +963,10 @@ static ssize_t state_show(struct device *dev, struct device_attribute *attr, cha
 		       in->lim_ok ? in->sgm_ichg_ua : -1, in->lim_ok ? in->sgm_vreg_uv : -1,
 		       in->lim_ok ? in->sgm_iindpm_ua : -1,
 		       in->st.reg01, in->st.reg08, dc->reg09, dc->kicks, dc->polls,
-		       dc->transitions, dc->faults, dc->faults_total, dc->safe_pending);
+		       dc->transitions, dc->faults, dc->faults_total, dc->safe_pending,
+		       READ_ONCE(dc_pd_9v), dc->hv_allow, dc->hv_block, dc->hv_lock,
+		       dc->hv_block ? dc->hv_reason : "-", dc->hv_falls_total, dc->pd_ret,
+		       in->mt_online_ok ? in->mt_online : -1, in->mt_mivr_uv);
 	mutex_unlock(&dc->lock);
 	return n;
 }
@@ -825,10 +1099,11 @@ static int rp4pro_dualchg_probe(struct platform_device *pdev)
 	mutex_lock(&dc->lock);
 	ret = dc_sgm_off(dc);	/* already the SGM probe's state: verifies it */
 	mutex_unlock(&dc->lock);
-	dev_info(dev, "rp4pro-dualchg: SGM41513 in bulk only: ICHG <= %d uA, IINDPM %d uA, VREG %d uV, watchdog %d s; input <= min(source, %d uA) with the MT6360, charge <= %d uA; start < %d uV, handover >= %d uV; board %d..%d mC; SGM %s\n",
+	dev_info(dev, "rp4pro-dualchg: SGM41513 in bulk only: ICHG <= %d uA, IINDPM %d uA, VREG %d uV, watchdog %d s; input <= min(source, %d uA) with the MT6360, charge <= %d uA; start < %d uV, handover >= %d uV; board %d..%d mC; SGM %s; PD 9 V %s, fallback to 5 V on a fault\n",
 		 DC_SGM_ICHG_UA, DC_SGM_IINDPM_UA, DC_SGM_VREG_UV, DC_SGM_WD_S,
 		 DC_INPUT_TOTAL_UA, DC_ICHG_TOTAL_UA, DC_VBAT_ENTER_UV, DC_VBAT_HANDOVER_UV,
-		 DC_TEMP_MIN_MC, DC_TEMP_MAX_MC, ret ? "NOT verified off" : "off");
+		 DC_TEMP_MIN_MC, DC_TEMP_MAX_MC, ret ? "NOT verified off" : "off",
+		 READ_ONCE(dc_pd_9v) ? "on" : "off (pd_9v=N)");
 	queue_delayed_work(system_wq, &dc->work, 0);
 	return 0;
 }
@@ -866,5 +1141,5 @@ static struct platform_driver rp4pro_dualchg_driver = {
 };
 module_platform_driver(rp4pro_dualchg_driver);
 
-MODULE_DESCRIPTION("Retroid Pocket 4 Pro: dual-charger coordinator (SGM41513 bulk below stock's values, MT6360 untouched)");
+MODULE_DESCRIPTION("Retroid Pocket 4 Pro: dual-charger coordinator (SGM41513 bulk below stock's values, MT6360 untouched, PD 9 V fallback)");
 MODULE_LICENSE("GPL");
