@@ -37,6 +37,22 @@ config SCSI_UFS_RP4PRO_RO_LOCK
 	  marks each disk read-only (set_disk_ro).
 	  If unsure, say N.
 
+config SCSI_UFS_RP4PRO_BOOTA_WINDOW
+	bool "Retroid Pocket 4 Pro: one compiled-in write window on boot_a"
+	depends on SCSI_UFS_RP4PRO_RO_LOCK
+	help
+	  ROCKNIX kernel-update image only (not for upstream).  The RO lock
+	  then sets the write window to fixed constants in ufshcd.c instead
+	  of none: LUN 2 (the user-data LU), 4096-byte LBAs 173312..189695
+	  = GPT partition boot_a (16384 blocks, 64 MiB), so the ROCKNIX
+	  initramfs can write a new boot image there during an update.
+	  Command line and modprobe options still cannot change it.
+	  WRITE(10)/WRITE(16) wholly inside that range and SYNCHRONIZE CACHE
+	  on that LU pass; every other LBA (lk_a ends at 173311,
+	  vendor_boot_a starts at 189696), LU, opcode and query or
+	  descriptor write stays refused.
+	  If unsure, say N.
+
 config SCSI_UFS_CRYPTO
 	bool "UFS Crypto Engine Support"
 	depends on BLK_INLINE_ENCRYPTION

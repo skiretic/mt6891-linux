@@ -11867,10 +11867,29 @@ static int __init ufshcd_core_init(void)
 				wp_first_lba, wp_last_lba);
 		wp_guard = true;
 		conservative_pm = true;
-		wp_lun = -1;
-		wp_first_lba = 0;
-		wp_last_lba = 0;
-		pr_info("ufshcd_core: rp4pro ro lock: write guard locked on, no write window\n");
+		if (IS_ENABLED(CONFIG_SCSI_UFS_RP4PRO_BOOTA_WINDOW)) {
+			/*
+			 * ROCKNIX kernel updates: exactly one window, fixed at
+			 * build time = GPT partition boot_a on the user-data
+			 * LU: LUN 2, 4096-byte LBAs 173312..189695 (16384
+			 * blocks, 64 MiB).  Sources: GPT dump fw167/gpt.bin
+			 * entry 30 (lk_a 172800..173311 below it,
+			 * vendor_boot_a 189696.. above it), the mtkclient
+			 * dump/flash logs (sector 173312, count 16384) and the
+			 * mainline read (sdc30 start 1386496 size 131072, in
+			 * 512-byte units).
+			 */
+			wp_lun = 2;
+			wp_first_lba = 173312;
+			wp_last_lba = 189695;
+			pr_info("ufshcd_core: rp4pro ro lock: write guard locked on, ONE write window: LUN %d LBA %llu..%llu (boot_a), all else refused\n",
+				wp_lun, wp_first_lba, wp_last_lba);
+		} else {
+			wp_lun = -1;
+			wp_first_lba = 0;
+			wp_last_lba = 0;
+			pr_info("ufshcd_core: rp4pro ro lock: write guard locked on, no write window\n");
+		}
 	}
 
 	ufs_debugfs_init();
