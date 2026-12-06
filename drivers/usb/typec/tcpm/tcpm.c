@@ -590,6 +590,8 @@ struct tcpm_port {
 
 	unsigned int operating_snk_mw;
 	bool update_sink_caps;
+	/* rp4pro local (PD 9 V): request only vSafe5V sink PDOs, tcpm_rp4pro_sink_5v_only() */
+	bool rp4_snk_5v_only;
 
 	/* Requested current / voltage to the port partner */
 	u32 req_current_limit;
@@ -4532,6 +4534,10 @@ static int tcpm_pd_select_pdo(struct tcpm_port *port, int *sink_pdo,
 				continue;
 			}
 
+			/* rp4pro local: 5 V fallback, sink PDOs above 5 V are not used */
+			if (port->rp4_snk_5v_only && max_snk_mv > 5000)
+				continue;
+
 			if (max_src_mv <= max_snk_mv &&
 				min_src_mv >= min_snk_mv) {
 				/* Prefer higher voltages if available */
@@ -8065,6 +8071,51 @@ unlock:
 	mutex_unlock(&port->lock);
 	return ret;
 }
+
+/*
+ * rp4pro local (Retroid Pocket 4 Pro, PD 9 V): a charger policy driver limits
+ * the sink to vSafe5V (on) or gives it the whole sink PDO list of the DT
+ * again (off).  The flag stays until it is changed, across hard resets and
+ * detaches; the PDOs advertised to the partner (Sink_Capabilities) do not
+ * change, only which of them tcpm_pd_select_pdo() may use.  When the flag is
+ * on while the contract is above 5 V, or it has just been turned off, a port
+ * in SNK_READY with a PD contract (fixed PDO, not PPS / AVS) starts a new
+ * power negotiation on the source's last Source_Capabilities, as
+ * tcpm_pd_set() does for a new sink capability set.  Any other state (source, swaps,
+ * unattached, negotiation in progress) is left alone: the next negotiation
+ * uses the flag.  Returns 0, or -EAGAIN when a negotiation was needed but
+ * could not start now (the caller tries again; a refused "all" leaves the
+ * flag on, so the safe side holds until it goes through).
+ */
+int tcpm_rp4pro_sink_5v_only(struct tcpm_port *port, bool on)
+{
+	bool changed;
+	int ret = 0;
+
+	mutex_lock(&port->lock);
+	changed = port->rp4_snk_5v_only != on;
+	port->rp4_snk_5v_only = on;
+	if (changed)
+		tcpm_log(port, "rp4pro: sink PDOs %s", on ? "5 V only" : "all");
+	if ((on ? port->supply_voltage > 5000 : changed) &&
+	    port->state == SNK_READY && port->pd_capable && port->explicit_contract &&
+	    !port->pps_data.active && !port->spr_avs_data.active) {
+		port->upcoming_state = SNK_NEGOTIATE_CAPABILITIES;
+		port->update_sink_caps = true;
+		ret = tcpm_ams_start(port, POWER_NEGOTIATION);
+		if (ret == -EAGAIN) {
+			port->upcoming_state = INVALID_STATE;
+			/* not started: "all" waits for the next call, "5 V only" stays */
+			if (!on)
+				port->rp4_snk_5v_only = true;
+		} else {
+			ret = 0;
+		}
+	}
+	mutex_unlock(&port->lock);
+	return ret;
+}
+EXPORT_SYMBOL_GPL(tcpm_rp4pro_sink_5v_only);
 
 static const struct typec_operations tcpm_ops = {
 	.try_role = tcpm_try_role,
