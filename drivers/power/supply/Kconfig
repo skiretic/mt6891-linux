@@ -897,6 +897,21 @@ config CHARGER_RP4PRO_SGM41513
 	  limit <= 1.5 A, OTG never) for a future dual-charging coordinator.
 	  No IRQ or GPIO.  Say Y on that handheld.
 
+config CHARGER_RP4PRO_DUALCHG
+	tristate "Retroid Pocket 4 Pro: dual-charger coordinator (SGM41513 + MT6360)"
+	depends on CHARGER_RP4PRO_SGM41513 && OF
+	help
+	  Lets the SGM41513 second charger of the Retroid Pocket 4 Pro add
+	  a small current in the bulk phase next to the MT6360, which it
+	  never writes: SGM input limit 500 mA, charge current 500 mA,
+	  charge voltage 4.208 V, I2C watchdog kicked every 10 s, only with
+	  a fixed 5 V USB-C contract that leaves room for both chargers
+	  (sum of input limits <= min(contract, 2 A)), the battery below
+	  4.0 V to start and the board between 10 and 45 C; handover to the
+	  MT6360 alone at 4.10 V.  Every fault, unplug, suspend, shutdown
+	  or remove switches the SGM off.  State in the device's "state"
+	  file.  Say Y on that handheld.
+
 config CHARGER_SMB347
 	tristate "Summit Microelectronics SMB3XX Battery Charger"
 	depends on I2C
