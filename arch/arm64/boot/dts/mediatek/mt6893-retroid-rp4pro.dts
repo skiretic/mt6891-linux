@@ -468,9 +468,17 @@
  * compatible is the one that uses the top base (MT8192, same generation, does
  * the same).  Clocks as stock (source = msdc30_1_sel, hclk = infra_ao msdc1,
  * source_cg = infra_ao msdc1_src; the stock ids match this header).  Pins:
- * stock mmc1_pins_default (GPIO51 clk, GPIO52-56 cmd/dat, mode 1).  First run
- * is high-speed only (no UHS): the card is read-only for now, and UHS tuning
- * on this SoC is untested in mainline.
+ * stock mmc1_pins_default (GPIO51 clk, GPIO52-56 cmd/dat, mode 1).
+ *
+ * UHS-I as stock: sd-uhs-sdr12/25/50 + ddr50, no sdr104, max-frequency
+ * 200 MHz (live.dts mmc1).  Stock runs "ultra high speed DDR50" (dmesg 5.357)
+ * with VMC (MT6360 LDO3, vqmmc) at 1.8 V (regulators.txt: VMC 1800000) and a
+ * 48 MHz card clock from a 192 MHz source (sclk 47999984 = source / 4 in DDR
+ * mode), i.e. msdc30_1_sel = msdcpll_d2 with msdcpll at 384 MHz; the source is
+ * set here so it does not depend on what the bootloader left.  Stock
+ * mmc1_pins_uhs (0x78) has the same pinmux, pulls and drive (raw 1 = 4 mA) as
+ * mmc1_pins_default (0x77), so state_uhs reuses the default group.  The
+ * stock "pull_down" state is vendor-only (mtk-sd does not use it).
  */
 &pio {
 	mmc1_pins_default: mmc1-default {
@@ -496,17 +504,21 @@
 		 <&infracfg_ao CLK_INFRA_AO_MSDC1>,
 		 <&infracfg_ao CLK_INFRA_AO_MSDC1_SRC>;
 	clock-names = "source", "hclk", "source_cg";
+	assigned-clocks = <&apmixed CLK_APMIXED_MSDCPLL>,
+			  <&topckgen CLK_TOP_MSDC30_1_SEL>;
+	assigned-clock-parents = <0>, <&topckgen CLK_TOP_MSDCPLL_D2>;
+	assigned-clock-rates = <384000000>, <0>;
 	pinctrl-names = "default", "state_uhs";
 	pinctrl-0 = <&mmc1_pins_default>;
 	pinctrl-1 = <&mmc1_pins_default>;
 	bus-width = <4>;
-	max-frequency = <50000000>;
+	max-frequency = <200000000>;
 	cap-sd-highspeed;
-	/delete-property/ sd-uhs-sdr12;
-	/delete-property/ sd-uhs-sdr25;
-	/delete-property/ sd-uhs-sdr50;
+	sd-uhs-sdr12;
+	sd-uhs-sdr25;
+	sd-uhs-sdr50;
+	sd-uhs-ddr50;
 	/delete-property/ sd-uhs-sdr104;
-	/delete-property/ sd-uhs-ddr50;
 	no-mmc;
 	no-sdio;
 	cd-gpios = <&pio 23 GPIO_ACTIVE_LOW>;
