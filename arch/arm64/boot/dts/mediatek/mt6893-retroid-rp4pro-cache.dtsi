@@ -1,0 +1,182 @@
+// SPDX-License-Identifier: (GPL-2.0-only OR MIT)
+/*
+ * Retroid Pocket 4 Pro (MT6891 bin of MT6893): CPU cache geometry, read from
+ * CLIDR_EL1 / CCSIDR_EL1 on every CPU of the device (rp4pro FINDINGS P39):
+ *   cpu0-3 Cortex-A55: L1 32 KiB I + 32 KiB D, private L2 128 KiB
+ *   cpu4-6 Cortex-A78: L1 64 KiB I + 64 KiB D, private L2 256 KiB
+ *   cpu7   Cortex-A78: L1 64 KiB I + 64 KiB D, private L2 512 KiB
+ *   L3 2 MiB, shared by all eight CPUs (DSU).
+ * Without these nodes sysfs has no cache sizes and the scheduler has no
+ * last-level-cache sharing information.
+ */
+
+&{/cpus} {
+	l2_0: l2-cache0 {
+		compatible = "cache";
+		cache-level = <2>;
+		cache-size = <131072>;
+		cache-line-size = <64>;
+		cache-sets = <512>;
+		next-level-cache = <&l3_0>;
+		cache-unified;
+	};
+
+	l2_1: l2-cache1 {
+		compatible = "cache";
+		cache-level = <2>;
+		cache-size = <131072>;
+		cache-line-size = <64>;
+		cache-sets = <512>;
+		next-level-cache = <&l3_0>;
+		cache-unified;
+	};
+
+	l2_2: l2-cache2 {
+		compatible = "cache";
+		cache-level = <2>;
+		cache-size = <131072>;
+		cache-line-size = <64>;
+		cache-sets = <512>;
+		next-level-cache = <&l3_0>;
+		cache-unified;
+	};
+
+	l2_3: l2-cache3 {
+		compatible = "cache";
+		cache-level = <2>;
+		cache-size = <131072>;
+		cache-line-size = <64>;
+		cache-sets = <512>;
+		next-level-cache = <&l3_0>;
+		cache-unified;
+	};
+
+	l2_4: l2-cache4 {
+		compatible = "cache";
+		cache-level = <2>;
+		cache-size = <262144>;
+		cache-line-size = <64>;
+		cache-sets = <512>;
+		next-level-cache = <&l3_0>;
+		cache-unified;
+	};
+
+	l2_5: l2-cache5 {
+		compatible = "cache";
+		cache-level = <2>;
+		cache-size = <262144>;
+		cache-line-size = <64>;
+		cache-sets = <512>;
+		next-level-cache = <&l3_0>;
+		cache-unified;
+	};
+
+	l2_6: l2-cache6 {
+		compatible = "cache";
+		cache-level = <2>;
+		cache-size = <262144>;
+		cache-line-size = <64>;
+		cache-sets = <512>;
+		next-level-cache = <&l3_0>;
+		cache-unified;
+	};
+
+	l2_7: l2-cache7 {
+		compatible = "cache";
+		cache-level = <2>;
+		cache-size = <524288>;
+		cache-line-size = <64>;
+		cache-sets = <1024>;
+		next-level-cache = <&l3_0>;
+		cache-unified;
+	};
+
+	l3_0: l3-cache {
+		compatible = "cache";
+		cache-level = <3>;
+		cache-size = <2097152>;
+		cache-line-size = <64>;
+		cache-sets = <2048>;
+		cache-unified;
+	};
+};
+
+&cpu0 {
+	i-cache-size = <32768>;
+	i-cache-line-size = <64>;
+	i-cache-sets = <128>;
+	d-cache-size = <32768>;
+	d-cache-line-size = <64>;
+	d-cache-sets = <128>;
+	next-level-cache = <&l2_0>;
+};
+
+&cpu1 {
+	i-cache-size = <32768>;
+	i-cache-line-size = <64>;
+	i-cache-sets = <128>;
+	d-cache-size = <32768>;
+	d-cache-line-size = <64>;
+	d-cache-sets = <128>;
+	next-level-cache = <&l2_1>;
+};
+
+&cpu2 {
+	i-cache-size = <32768>;
+	i-cache-line-size = <64>;
+	i-cache-sets = <128>;
+	d-cache-size = <32768>;
+	d-cache-line-size = <64>;
+	d-cache-sets = <128>;
+	next-level-cache = <&l2_2>;
+};
+
+&cpu3 {
+	i-cache-size = <32768>;
+	i-cache-line-size = <64>;
+	i-cache-sets = <128>;
+	d-cache-size = <32768>;
+	d-cache-line-size = <64>;
+	d-cache-sets = <128>;
+	next-level-cache = <&l2_3>;
+};
+
+&cpu4 {
+	i-cache-size = <65536>;
+	i-cache-line-size = <64>;
+	i-cache-sets = <256>;
+	d-cache-size = <65536>;
+	d-cache-line-size = <64>;
+	d-cache-sets = <256>;
+	next-level-cache = <&l2_4>;
+};
+
+&cpu5 {
+	i-cache-size = <65536>;
+	i-cache-line-size = <64>;
+	i-cache-sets = <256>;
+	d-cache-size = <65536>;
+	d-cache-line-size = <64>;
+	d-cache-sets = <256>;
+	next-level-cache = <&l2_5>;
+};
+
+&cpu6 {
+	i-cache-size = <65536>;
+	i-cache-line-size = <64>;
+	i-cache-sets = <256>;
+	d-cache-size = <65536>;
+	d-cache-line-size = <64>;
+	d-cache-sets = <256>;
+	next-level-cache = <&l2_6>;
+};
+
+&cpu7 {
+	i-cache-size = <65536>;
+	i-cache-line-size = <64>;
+	i-cache-sets = <256>;
+	d-cache-size = <65536>;
+	d-cache-line-size = <64>;
+	d-cache-sets = <256>;
+	next-level-cache = <&l2_7>;
+};
