@@ -655,6 +655,9 @@
 /* CPU DVFS through MCUPM (read-only unless mediatek_cpufreq_mcupm.mode=1) */
 #include "mt6893-retroid-rp4pro-cpufreq.dtsi"
 
+/* CPU caches (CCSIDR geometry) */
+#include "mt6893-retroid-rp4pro-cache.dtsi"
+
 /* ------------------------------------------------------------- touchscreen */
 
 /*
