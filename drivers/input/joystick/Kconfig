@@ -425,9 +425,12 @@ config JOYSTICK_SEESAW
 config JOYSTICK_RETROID_POCKET
 	tristate "Retroid Pocket 4 Pro built-in gamepad"
 	depends on SERIAL_DEV_BUS
+	select INPUT_FF_MEMLESS
 	help
 	  Say Y here to support the built-in controls of the Retroid Pocket
-	  4 Pro, which are read by an MCU attached to a SoC UART.
+	  4 Pro, which are read by an MCU attached to a SoC UART.  The
+	  vibration motor (a regulator-driven motor) is offered as
+	  force-feedback rumble on the gamepad device.
 
 	  To compile this driver as a module, choose M here: the module will
 	  be called retroid-pocket-gamepad.
