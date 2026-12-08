@@ -336,6 +336,8 @@
  * UART1 (GPIO94 RX / GPIO95 TX, muxed by LK): the controls MCU, 115200 8N1
  * (controller-re.md D2-D4).  GPIO22 is the MCU power line the stock
  * "mcupower" sysfs toggles (controller-re.md D8, panel-nt36672a.md 2).
+ * vibration-supply: the motor on the MT6359 VIBR LDO, driven by the gamepad
+ * driver as FF_RUMBLE on the pad itself (see the misc dtsi vibrator note).
  */
 &apuart1 {
 	status = "okay";
@@ -343,6 +345,7 @@
 	gamepad {
 		compatible = "retroid,rp4pro-gamepad";
 		power-gpios = <&pio 22 GPIO_ACTIVE_HIGH>;
+		vibration-supply = <&mt_pmic_vibr_ldo_reg>;
 	};
 };
 
@@ -872,7 +875,7 @@
 /* Wi-Fi / BT (consys + wifi + carve-outs); inert unless rp4pro_wifi.config */
 #include "mt6893-retroid-rp4pro-wifi.dtsi"
 
-/* battery, vibrator, LEDs; inert unless rp4pro_misc.config */
+/* battery, LEDs; inert unless rp4pro_misc.config */
 #include "mt6893-retroid-rp4pro-misc.dtsi"
 
 /* USB-C: MT6360 TCPC + TCPM role switch, OTG VBUS; inert unless the modules load */

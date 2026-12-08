@@ -24,6 +24,12 @@
  *   02                                  ack flash-size message
  *
  * Protocol recovered from the vendor userspace driver for interoperability.
+ *
+ * Rumble: the MCU has no motor command.  The single vibration motor hangs off
+ * a PMIC LDO (MT6359 VIBR on the RP4 Pro), given as "vibration-supply" on this
+ * node; the driver offers FF_RUMBLE on the gamepad itself, so emulators that
+ * rumble "the controller" reach the motor, and maps the magnitude onto the LDO
+ * voltage like regulator-haptic did (stock range 1.2..3.3 V).
  */
 
 #include <linux/delay.h>
@@ -32,13 +38,17 @@
 #include <linux/jiffies.h>
 #include <linux/kernel.h>
 #include <linux/math.h>
+#include <linux/math64.h>
 #include <linux/minmax.h>
 #include <linux/mod_devicetable.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
+#include <linux/pm.h>
 #include <linux/regulator/consumer.h>
 #include <linux/serdev.h>
+#include <linux/spinlock.h>
 #include <linux/unaligned.h>
+#include <linux/workqueue.h>
 
 #define RPG_BAUD		115200
 #define RPG_HDR_LEN		8	/* magic(4) seq cmd len(2) */
@@ -69,6 +79,14 @@
 #define RPG_TRIG_REST		1830	/* raw value with the trigger released */
 #define RPG_TRIG_RANGE		1500	/* rest - fully pressed, rounded up */
 #define RPG_TRIG_FLAT		40
+
+/*
+ * Motor voltage range: stock "regulator-vibrator" strength steps 1200 / 1800 /
+ * 2800 / 3300 mV span the whole VIBR range.  The max must be a voltage the LDO
+ * can select exactly (3.3 V is a VIBR step), or full strength fails.
+ */
+#define RPG_VIB_MIN_UV		1200000
+#define RPG_VIB_MAX_UV		3300000
 
 /*
  * Software stick calibration.  Both sticks of the unit under test rest off
@@ -153,6 +171,15 @@ struct rpg {
 	struct input_dev *input;
 	struct gpio_desc *power_gpio;
 	struct regulator *vcc;
+
+	/* rumble; vib is NULL when the board describes no motor */
+	struct regulator *vib;
+	struct work_struct vib_work;
+	struct mutex vib_lock;	/* serialises motor regulator changes */
+	spinlock_t vib_slock;	/* protects vib_level and vib_stopped */
+	u16 vib_level;		/* requested magnitude, 0 = off */
+	bool vib_stopped;	/* suspended or going away: keep the motor off */
+	bool vib_on;		/* regulator enabled by us (under vib_lock) */
 
 	struct mutex tx_lock;	/* serialises frame building and writes */
 	u8 tx_seq;
@@ -425,6 +452,112 @@ static const struct serdev_device_ops rpg_serdev_ops = {
 	.write_wakeup = serdev_device_write_wakeup,
 };
 
+/* Called with vib_lock held. */
+static void rpg_vib_set(struct rpg *rpg, u16 level)
+{
+	struct device *dev = &rpg->serdev->dev;
+	int uv, ret;
+
+	if (!level) {
+		if (rpg->vib_on) {
+			ret = regulator_disable(rpg->vib);
+			if (ret)
+				dev_err_ratelimited(dev, "motor off: %d\n", ret);
+			else
+				rpg->vib_on = false;
+		}
+		return;
+	}
+
+	uv = RPG_VIB_MIN_UV +
+	     (int)div_u64((u64)(RPG_VIB_MAX_UV - RPG_VIB_MIN_UV) * level, 0xffff);
+	ret = regulator_set_voltage(rpg->vib, uv, RPG_VIB_MAX_UV);
+	if (ret) {
+		dev_err_ratelimited(dev, "motor %d uV: %d\n", uv, ret);
+		return;
+	}
+	if (!rpg->vib_on) {
+		ret = regulator_enable(rpg->vib);
+		if (ret)
+			dev_err_ratelimited(dev, "motor on: %d\n", ret);
+		else
+			rpg->vib_on = true;
+	}
+}
+
+static void rpg_vib_work(struct work_struct *work)
+{
+	struct rpg *rpg = container_of(work, struct rpg, vib_work);
+	unsigned long flags;
+	u16 level;
+
+	spin_lock_irqsave(&rpg->vib_slock, flags);
+	level = rpg->vib_stopped ? 0 : rpg->vib_level;
+	spin_unlock_irqrestore(&rpg->vib_slock, flags);
+
+	mutex_lock(&rpg->vib_lock);
+	rpg_vib_set(rpg, level);
+	mutex_unlock(&rpg->vib_lock);
+}
+
+/*
+ * Memless play callback, atomic (called under the input event lock and from
+ * the ff-memless timer).  One motor for the two rumble channels: take the
+ * stronger of the two, so a weak-only effect is still felt and strong + weak
+ * together cannot exceed full scale.  ff-memless has already applied the gain.
+ */
+static int rpg_vib_play(struct input_dev *input, void *data,
+			struct ff_effect *effect)
+{
+	struct rpg *rpg = input_get_drvdata(input);
+	unsigned long flags;
+
+	if (effect->type != FF_RUMBLE)
+		return 0;
+
+	spin_lock_irqsave(&rpg->vib_slock, flags);
+	rpg->vib_level = max(effect->u.rumble.strong_magnitude,
+			     effect->u.rumble.weak_magnitude);
+	if (!rpg->vib_stopped)
+		schedule_work(&rpg->vib_work);
+	spin_unlock_irqrestore(&rpg->vib_slock, flags);
+
+	return 0;
+}
+
+/* Stop the motor and keep it stopped until rpg_vib_resume(). */
+static void rpg_vib_stop(struct rpg *rpg)
+{
+	unsigned long flags;
+
+	spin_lock_irqsave(&rpg->vib_slock, flags);
+	rpg->vib_stopped = true;
+	spin_unlock_irqrestore(&rpg->vib_slock, flags);
+
+	cancel_work_sync(&rpg->vib_work);
+
+	mutex_lock(&rpg->vib_lock);
+	rpg_vib_set(rpg, 0);
+	mutex_unlock(&rpg->vib_lock);
+}
+
+static void rpg_vib_resume(struct rpg *rpg)
+{
+	unsigned long flags;
+
+	spin_lock_irqsave(&rpg->vib_slock, flags);
+	rpg->vib_stopped = false;
+	/* an effect still running in ff-memless gets its level back */
+	if (rpg->vib_level)
+		schedule_work(&rpg->vib_work);
+	spin_unlock_irqrestore(&rpg->vib_slock, flags);
+}
+
+static void rpg_vib_release(void *data)
+{
+	rpg_vib_stop(data);
+}
+
 static void rpg_power_off(void *data)
 {
 	struct rpg *rpg = data;
@@ -459,6 +592,28 @@ static int rpg_probe(struct serdev_device *serdev)
 			return dev_err_probe(dev, PTR_ERR(rpg->vcc), "vcc\n");
 		rpg->vcc = NULL;
 	}
+
+	/*
+	 * Shared (not exclusive) get: this driver is the only consumer of the
+	 * motor LDO, and a shared handle lets regulator_late_cleanup() still
+	 * turn off an LDO left on by the bootloader while no effect plays.
+	 */
+	rpg->vib = devm_regulator_get_optional(dev, "vibration");
+	if (IS_ERR(rpg->vib)) {
+		if (PTR_ERR(rpg->vib) != -ENODEV)
+			return dev_err_probe(dev, PTR_ERR(rpg->vib), "vibration\n");
+		rpg->vib = NULL;
+	}
+	if (rpg->vib) {
+		mutex_init(&rpg->vib_lock);
+		spin_lock_init(&rpg->vib_slock);
+		INIT_WORK(&rpg->vib_work, rpg_vib_work);
+		/* runs after the input device is unregistered (devm order) */
+		ret = devm_add_action_or_reset(dev, rpg_vib_release, rpg);
+		if (ret)
+			return ret;
+	}
+
 	rpg->power_gpio = devm_gpiod_get_optional(dev, "power", GPIOD_OUT_LOW);
 	if (IS_ERR(rpg->power_gpio))
 		return dev_err_probe(dev, PTR_ERR(rpg->power_gpio), "power gpio\n");
@@ -498,6 +653,14 @@ static int rpg_probe(struct serdev_device *serdev)
 	input_set_abs_params(input, ABS_Z, 0, RPG_TRIG_RANGE, 2, RPG_TRIG_FLAT);
 	input_set_abs_params(input, ABS_RZ, 0, RPG_TRIG_RANGE, 2, RPG_TRIG_FLAT);
 
+	if (rpg->vib) {
+		input_set_drvdata(input, rpg);
+		input_set_capability(input, EV_FF, FF_RUMBLE);
+		ret = input_ff_create_memless(input, NULL, rpg_vib_play);
+		if (ret)
+			return dev_err_probe(dev, ret, "force feedback\n");
+	}
+
 	serdev_device_set_client_ops(serdev, &rpg_serdev_ops);
 	ret = devm_serdev_device_open(dev, serdev);
 	if (ret)
@@ -519,6 +682,28 @@ static int rpg_probe(struct serdev_device *serdev)
 	return 0;
 }
 
+static int rpg_suspend(struct device *dev)
+{
+	struct rpg *rpg = dev_get_drvdata(dev);
+
+	if (rpg->vib)
+		rpg_vib_stop(rpg);
+
+	return 0;
+}
+
+static int rpg_resume(struct device *dev)
+{
+	struct rpg *rpg = dev_get_drvdata(dev);
+
+	if (rpg->vib)
+		rpg_vib_resume(rpg);
+
+	return 0;
+}
+
+static DEFINE_SIMPLE_DEV_PM_OPS(rpg_pm_ops, rpg_suspend, rpg_resume);
+
 static const struct of_device_id rpg_of_match[] = {
 	{ .compatible = "retroid,rp4pro-gamepad" },
 	{ }
@@ -530,6 +715,7 @@ static struct serdev_device_driver rpg_driver = {
 	.driver = {
 		.name = "retroid-pocket-gamepad",
 		.of_match_table = rpg_of_match,
+		.pm = pm_sleep_ptr(&rpg_pm_ops),
 	},
 };
 module_serdev_device_driver(rpg_driver);
