@@ -21,6 +21,21 @@ config MTK_COMBO_WIFI
 	depends on MTK_COMBO && CFG80211
 	default MTK_COMBO
 
+config MTK_WLAN_DUAL_STA
+	bool "MT6893 Wi-Fi: second station interface (wlan1)"
+	depends on MTK_COMBO_WIFI
+	default n
+	help
+	  The vendor gen4m driver can create a second station interface,
+	  wlan1, for Android's dual-STA feature.  Its MAC address is the
+	  wlan0 address from NVRAM with bit 1 of the fourth byte flipped.
+	  A plain Linux network manager (connman, NetworkManager, iwd) sees
+	  wlan0 and wlan1 as two Wi-Fi devices and may join the network on
+	  either, so the unit's MAC address and DHCP lease change between
+	  boots.
+
+	  Say N unless your userspace drives dual STA.
+
 config MTK_COMBO_BT
 	tristate "MediaTek MT6893 Bluetooth HCI driver"
 	depends on MTK_COMBO && MTK_BTIF && BT
