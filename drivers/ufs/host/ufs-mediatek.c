@@ -2467,7 +2467,24 @@ out:
  */
 static void ufs_mtk_remove(struct platform_device *pdev)
 {
+	struct ufs_hba *hba = platform_get_drvdata(pdev);
+	struct ufs_vreg_info *info = &hba->vreg_info;
+	struct ufs_vreg *vregs[] = { info->vcc, info->vccq, info->vccq2 };
+	int i;
+
 	ufshcd_pltfrm_remove(pdev);
+
+	/*
+	 * ufshcd_hba_exit() leaves always_on rails (broken VCC, the VCCQx
+	 * fix-up) enabled. Drop that enable now that the host is down, so
+	 * the devm regulator put does not find an unbalanced enable count.
+	 */
+	for (i = 0; i < ARRAY_SIZE(vregs); i++) {
+		if (vregs[i] && vregs[i]->always_on && vregs[i]->enabled) {
+			regulator_disable(vregs[i]->reg);
+			vregs[i]->enabled = false;
+		}
+	}
 }
 
 static int ufs_mtk_system_suspend(struct device *dev)
