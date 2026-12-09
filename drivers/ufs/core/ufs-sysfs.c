@@ -145,6 +145,10 @@ static inline ssize_t ufs_sysfs_pm_lvl_store(struct device *dev,
 	if (value >= UFS_PM_LVL_MAX || value < hba->pm_lvl_min)
 		return -EINVAL;
 
+	/* rp4pro RO lock: no device power-down, link off or DeepSleep */
+	if (IS_ENABLED(CONFIG_SCSI_UFS_RP4PRO_RO_LOCK) && value > UFS_PM_LVL_3)
+		return -EPERM;
+
 	if (ufs_pm_lvl_states[value].dev_state == UFS_DEEPSLEEP_PWR_MODE &&
 	    (!(hba->caps & UFSHCD_CAP_DEEPSLEEP) ||
 	     !(dev_info->wspecversion >= 0x310)))

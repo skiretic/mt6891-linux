@@ -53,6 +53,25 @@ config SCSI_UFS_RP4PRO_BOOTA_WINDOW
 	  descriptor write stays refused.
 	  If unsure, say N.
 
+config SCSI_UFS_RP4PRO_SLEEP
+	bool "Retroid Pocket 4 Pro: allow system suspend with the RO lock"
+	depends on SCSI_UFS_RP4PRO_RO_LOCK
+	help
+	  Device bring-up (not for upstream).  Without this the RO lock
+	  refuses system suspend with -EBUSY while the UFS host is bound.
+	  With it, system suspend runs the normal UFS path at spm_lvl 3:
+	  START STOP UNIT (power condition Sleep) to the device W-LU, link
+	  hibern8, then host clocks and reference clock off; resume
+	  reverses it.  START STOP UNIT is on the write guard's SCSI
+	  allowlist and hibern8 is a UniPro link command: nothing in this
+	  path writes data, descriptors or non-volatile flags, and the
+	  write guard stays forced on.  spm_lvl/rpm_lvl in sysfs refuse
+	  levels above 3 (device power-down, link off, DeepSleep), and
+	  suspend is still refused if spm_lvl is above 3.  Runtime PM,
+	  clock gating, auto-hibern8 and WriteBooster stay off
+	  (conservative_pm).
+	  If unsure, say N.
+
 config SCSI_UFS_CRYPTO
 	bool "UFS Crypto Engine Support"
 	depends on BLK_INLINE_ENCRYPTION

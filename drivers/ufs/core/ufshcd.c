@@ -10859,15 +10859,23 @@ static int ufshcd_wl_suspend(struct device *dev)
 	hba = shost_priv(sdev->host);
 
 	/*
-	 * rp4pro bring-up: the UFS low-power paths (SSU sleep/powerdown, link
-	 * hibern8, vendor rail and M-PHY handling) are untested on this board;
-	 * refuse system sleep while the host is bound.
+	 * rp4pro bring-up: with the RO lock, system sleep is refused while the
+	 * host is bound, unless SCSI_UFS_RP4PRO_SLEEP allows it at spm_lvl
+	 * 0..3 (device active/sleep via START STOP UNIT, link active/hibern8).
+	 * Device power-down, link off and DeepSleep stay refused.
 	 */
-	if (IS_ENABLED(CONFIG_SCSI_UFS_RP4PRO_RO_LOCK)) {
+	if (IS_ENABLED(CONFIG_SCSI_UFS_RP4PRO_RO_LOCK) &&
+	    (!IS_ENABLED(CONFIG_SCSI_UFS_RP4PRO_SLEEP) ||
+	     hba->spm_lvl > UFS_PM_LVL_3)) {
 		dev_warn(hba->dev,
-			 "rp4pro ro lock: refusing system suspend while UFS is bound (rmmod ufs-mediatek first)\n");
+			 "rp4pro ro lock: refusing system suspend while UFS is bound (spm_lvl %d; rmmod ufs-mediatek first)\n",
+			 hba->spm_lvl);
 		return -EBUSY;
 	}
+	if (IS_ENABLED(CONFIG_SCSI_UFS_RP4PRO_SLEEP))
+		dev_info(hba->dev,
+			 "rp4pro ro lock: system suspend at spm_lvl %d (write guard %s)\n",
+			 hba->spm_lvl, wp_guard ? "on" : "OFF");
 
 	down(&hba->host_sem);
 
@@ -10909,6 +10917,11 @@ out:
 	trace_ufshcd_wl_resume(hba, ret,
 		ktime_to_us(ktime_sub(ktime_get(), start)),
 		hba->curr_dev_pwr_mode, hba->uic_link_state);
+	if (IS_ENABLED(CONFIG_SCSI_UFS_RP4PRO_SLEEP))
+		dev_info(hba->dev,
+			 "rp4pro ro lock: system resume ret %d, dev_pwr %d link %d, %lld us\n",
+			 ret, hba->curr_dev_pwr_mode, hba->uic_link_state,
+			 ktime_to_us(ktime_sub(ktime_get(), start)));
 	if (!ret)
 		hba->is_sys_suspended = false;
 	up(&hba->host_sem);
@@ -11463,6 +11476,13 @@ int ufshcd_init(struct ufs_hba *hba, void __iomem *mmio_base, unsigned int irq)
 			       UFSHCD_CAP_TEMP_NOTIF);
 		hba->quirks |= UFSHCD_QUIRK_BROKEN_AUTO_HIBERN8;
 		hba->ahit = 0;
+	}
+	if (IS_ENABLED(CONFIG_SCSI_UFS_RP4PRO_SLEEP)) {
+		/* device Sleep + link hibern8, whatever the vendor init chose */
+		hba->spm_lvl = UFS_PM_LVL_3;
+		dev_info(hba->dev,
+			 "rp4pro ro lock: system suspend allowed at spm_lvl %d, rpm_lvl %d (runtime PM off)\n",
+			 hba->spm_lvl, hba->rpm_lvl);
 	}
 	dev_info(hba->dev,
 		 "write guard %s%s (lun %d lba %llu..%llu), conservative pm %s, caps 0x%x\n",
