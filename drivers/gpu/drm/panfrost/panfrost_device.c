@@ -618,6 +618,23 @@ void panfrost_device_dump_wedge_state(struct panfrost_device *pfdev,
 		dev_err(dev, "wedge state: core clk %lu Hz\n", clk_get_rate(pfdev->clock));
 }
 
+/*
+ * MFG_TIMESTAMP (g3d_config + 0x130): bit 0 enables the GPU timestamp input,
+ * bit 1 selects the SoC system timer (0 = an internal MFG timer).  Until it
+ * is set GPU_TIMESTAMP and WRITE_VALUE SYSTEM_TIMESTAMP jobs read 0 forever,
+ * while the cycle counter ticks.  The vendor kernel writes 3 here on every
+ * GPU power-on (mt_gpufreq_set_timestamp(), called from the kbase power-on
+ * callback right after the MTCMOS/clock bring-up); stock fw167 Image
+ * 0xffffff8008622750: dsb st; str #3, [g_mfg_base + 0x130].  With the SoC
+ * timer selected the GPU timestamp runs at the arch timer frequency, which
+ * is what DRM_PANFROST_PARAM_SYSTEM_TIMESTAMP_FREQUENCY reports.
+ */
+static void chopin_mfg_timestamp_enable(void)
+{
+	if (chopin_mfg)
+		writel(0x3, chopin_mfg + 0x0130);
+}
+
 static void chopin_mfg_axi_config(struct device *dev)
 {
 	struct device_node *np;
@@ -668,7 +685,10 @@ static void chopin_mfg_axi_config(struct device *dev)
 	val |= BIT(0);
 	writel(val, mfg + 0x0024);
 
-	dev_info(dev, "chopin MFG AXI/CG configured\n");
+	chopin_mfg_timestamp_enable();
+
+	dev_info(dev, "chopin MFG AXI/CG configured, timestamp 0x%x\n",
+		 readl(mfg + 0x0130));
 }
 
 
@@ -1009,6 +1029,8 @@ void panfrost_device_reset(struct panfrost_device *pfdev, bool enable_job_int)
 	bool parked = chopin_l2_slow_begin(pfdev);
 	unsigned long saved = chopin_l2_lowrate_begin(pfdev);
 
+	/* Like the vendor, on every power-up (runtime/system resume, recovery). */
+	chopin_mfg_timestamp_enable();
 	panfrost_gpu_soft_reset(pfdev);
 
 	panfrost_gpu_power_on(pfdev);
