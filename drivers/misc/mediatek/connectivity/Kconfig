@@ -36,6 +36,22 @@ config MTK_WLAN_DUAL_STA
 
 	  Say N unless your userspace drives dual STA.
 
+config MTK_WLAN_AP_IFACE
+	bool "MT6893 Wi-Fi: soft AP interface (ap0) at probe"
+	depends on MTK_COMBO_WIFI
+	default n
+	help
+	  The vendor gen4m driver registers p2p0 and an ap0 interface for
+	  Android's hotspot HAL when it probes.  ap0 is an AP-type interface
+	  whose scans the driver refuses, but a plain Linux network manager
+	  (connman, NetworkManager) sees it as a second Wi-Fi device, turns it
+	  into a station and tries to join the saved network on it.  That
+	  attempt cannot succeed and only ends at the manager's connect
+	  timeout, so Wi-Fi can take minutes to come up at boot.
+
+	  Say N unless your userspace drives the vendor hotspot HAL.  With N
+	  the driver registers p2p0 only.
+
 config MTK_COMBO_BT
 	tristate "MediaTek MT6893 Bluetooth HCI driver"
 	depends on MTK_COMBO && MTK_BTIF && BT

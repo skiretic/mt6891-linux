@@ -304,7 +304,11 @@ ifeq ($(CONFIG_MTK_WIFI_SNIFFER_RADIOTAP), y)
     ccflags-y += -DCFG_SUPPORT_PDMA_SCATTER
 endif
 
-ccflags-y += -DCFG_DRIVER_INITIAL_RUNNING_MODE=3
+ifeq ($(CONFIG_MTK_WLAN_AP_IFACE), y)
+    ccflags-y += -DCFG_DRIVER_INITIAL_RUNNING_MODE=3
+else
+    ccflags-y += -DCFG_DRIVER_INITIAL_RUNNING_MODE=0
+endif
 
 ifneq ($(filter 6765, $(WLAN_CHIP_ID)),)
     ccflags-y += -DCFG_SUPPORT_DUAL_STA=0
