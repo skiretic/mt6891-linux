@@ -8,6 +8,9 @@
 #include <linux/nvmem-consumer.h>
 #include <linux/platform_device.h>
 #include <linux/pm_opp.h>
+#include <linux/pm_qos.h>
+#include <linux/regulator/consumer.h>
+#include <linux/sysfs.h>
 
 #include <drm/drm_print.h>
 
@@ -138,47 +141,44 @@ module_param_named(dvfs_log, panfrost_dvfs_log, int, 0644);
 MODULE_PARM_DESC(dvfs_log, "Log this many more GPU clock changes (diagnostic)");
 
 /*
- * rp4pro image 20 (research/gpu-bringup.md s12, H12d): extra VGPU margin.
- * The DT table is the stock signoff voltage (the stock kernel runs it minus
- * the aging margin, then PTPOD/EEM moves it per unit and temperature; none
- * of that runs here).  vgpu_boost_uv (0..50000, 6.25 mV steps) is added to
- * every OPP at or above vgpu_boost_min_mhz, capped by the rail constraint
- * (800 mV in the image 20 DT = the stock MT6893 886 MHz signoff); VSRAM
- * then follows the vendor rule vsram = max(table vsram, vgpu).  Takes
- * effect at the next OPP change.
+ * rp4pro RP4-29 (research/gpu-overclock.md): GPU overclock and a user VGPU
+ * offset.
+ *
+ * The DT table holds the stock steps (350..836 MHz, the MT6891 SKU maximum)
+ * and, marked turbo-mode, the stock MT6893-SKU steps 848..886 MHz plus
+ * experimental steps above 886 MHz.  The turbo steps are real OPPs (devfreq
+ * lists them, the cooling device covers them), but at probe the devfreq
+ * max_freq is set to the highest non-turbo OPP, so nothing changes until
+ * userspace writes a higher max_freq.
+ *
+ * vgpu_offset_uv (sysfs, on the GPU device) is a signed VGPU offset in
+ * 6.25 mV steps, -100..+50 mV, added to every OPP with
+ * dev_pm_opp_adjust_voltage() and re-applied at once to the current OPP.
+ * Each OPP's VGPU is clamped to [MT6893_VGPU_FLOOR_UV, MT6893_VGPU_CEIL_UV];
+ * the ceiling is also the DT rail maximum, so no setting can exceed it.
+ * VSRAM is always derived from VGPU with the vendor rule
+ * vsram = max(750 mV, vgpu) (mt6893 __mt_gpufreq_get_vsram_volt_by_target_volt),
+ * capped at MT6893_VSRAM_CEIL_UV.
  */
-static unsigned int panfrost_vgpu_boost_uv;
-module_param_named(vgpu_boost_uv, panfrost_vgpu_boost_uv, uint, 0644);
-MODULE_PARM_DESC(vgpu_boost_uv, "MT6893: add this many uV (max 50000, 6250 steps) to VGPU at OPPs >= vgpu_boost_min_mhz (default 0)");
-static unsigned int panfrost_vgpu_boost_min_mhz;
-module_param_named(vgpu_boost_min_mhz, panfrost_vgpu_boost_min_mhz, uint, 0644);
-MODULE_PARM_DESC(vgpu_boost_min_mhz, "MT6893: lowest OPP (MHz) that gets vgpu_boost_uv (default 0 = all)");
+#define MT6893_VGPU_FLOOR_UV	550000	/* lowest stock signoff (350 MHz, table 1) */
+#define MT6893_VGPU_CEIL_UV	850000	/* stock 886 MHz signoff 800 mV + 50 mV */
+#define MT6893_VSRAM_MIN_UV	750000
+#define MT6893_VSRAM_CEIL_UV	850000
+#define MT6893_VSTEP_UV		6250	/* MT6315 buck and MT6359 LDO step */
+#define MT6893_OFFSET_MIN_UV	(-100000)
+#define MT6893_OFFSET_MAX_UV	50000
 
-static void mt6893_boost(struct device *dev, struct regulator **regs,
-			 unsigned long freq, struct dev_pm_opp_supply *new)
+static unsigned long mt6893_vgpu_for(unsigned long base_uv, int offset_uv)
 {
-	unsigned int boost = min(READ_ONCE(panfrost_vgpu_boost_uv), 50000U);
-	unsigned long v;
+	long v = (long)base_uv + offset_uv;
 
-	boost -= boost % 6250;
-	if (!boost ||
-	    freq < (unsigned long)READ_ONCE(panfrost_vgpu_boost_min_mhz) * 1000000UL)
-		return;
+	return clamp(v, (long)MT6893_VGPU_FLOOR_UV, (long)MT6893_VGPU_CEIL_UV);
+}
 
-	v = new[0].u_volt + boost;
-	if (!regulator_is_supported_voltage(regs[0], v, v)) {
-		dev_warn_once(dev, "vgpu_boost_uv: %lu uV outside the VGPU constraints, not boosted\n", v);
-		return;
-	}
-	new[0].u_volt = new[0].u_volt_min = new[0].u_volt_max = v;
-	if (v > new[1].u_volt) {
-		if (!regulator_is_supported_voltage(regs[1], v, v)) {
-			dev_warn_once(dev, "vgpu_boost_uv: vsram %lu uV outside the VSRAM constraints, not boosted\n", v);
-			new[0].u_volt = new[0].u_volt_min = new[0].u_volt_max = v - boost;
-			return;
-		}
-		new[1].u_volt = new[1].u_volt_min = new[1].u_volt_max = v;
-	}
+static unsigned long mt6893_vsram_for(unsigned long vgpu_uv)
+{
+	return clamp(vgpu_uv, (unsigned long)MT6893_VSRAM_MIN_UV,
+		     (unsigned long)MT6893_VSRAM_CEIL_UV);
 }
 
 static void mt6893_settle(int old_uv, int new_uv)
@@ -191,14 +191,68 @@ static void mt6893_settle(int old_uv, int new_uv)
 }
 
 static int mt6893_set_supply(struct regulator *reg, int old_uv,
-			     const struct dev_pm_opp_supply *s)
+			     unsigned long uv)
 {
-	int ret = regulator_set_voltage_triplet(reg, s->u_volt_min, s->u_volt,
-						s->u_volt_max);
+	int ret = regulator_set_voltage_triplet(reg, uv, uv, uv);
 
 	if (!ret)
-		mt6893_settle(old_uv, s->u_volt);
+		mt6893_settle(old_uv, uv);
 	return ret;
+}
+
+/*
+ * Put both rails at the voltages of @opp (its VGPU as adjusted by the user
+ * offset, clamped again here; VSRAM from the vendor rule).  Rising: VSRAM
+ * first, then VGPU; falling: VGPU first, then VSRAM.
+ */
+static int mt6893_apply_opp_volts(struct device *dev, struct regulator **regs,
+				  struct dev_pm_opp *opp, bool log)
+{
+	struct dev_pm_opp_supply s[2];
+	unsigned long vgpu, vsram, freq = dev_pm_opp_get_freq(opp);
+	int vgpu_old, vsram_old, ret;
+
+	ret = dev_pm_opp_get_supplies(opp, s);
+	if (ret)
+		return ret;
+	vgpu = clamp(s[0].u_volt, (unsigned long)MT6893_VGPU_FLOOR_UV,
+		     (unsigned long)MT6893_VGPU_CEIL_UV);
+	vsram = mt6893_vsram_for(vgpu);
+
+	if ((long)vsram - (long)vgpu < -100000 ||
+	    (long)vsram - (long)vgpu > 300000) {
+		dev_err(dev, "OPP %lu: vsram %lu - vgpu %lu outside -100..+300 mV\n",
+			freq, vsram, vgpu);
+		return -EINVAL;
+	}
+
+	vgpu_old = regulator_get_voltage(regs[0]);
+	vsram_old = regulator_get_voltage(regs[1]);
+	if (vgpu_old < 0 || vsram_old < 0)
+		return vgpu_old < 0 ? vgpu_old : vsram_old;
+
+	if (vgpu >= vgpu_old) {
+		ret = mt6893_set_supply(regs[1], vsram_old, vsram);
+		if (!ret)
+			ret = mt6893_set_supply(regs[0], vgpu_old, vgpu);
+	} else {
+		ret = mt6893_set_supply(regs[0], vgpu_old, vgpu);
+		if (!ret)
+			ret = mt6893_set_supply(regs[1], vsram_old, vsram);
+	}
+	if (ret) {
+		dev_err(dev, "OPP %lu: set vgpu %lu / vsram %lu uV failed: %d\n",
+			freq, vgpu, vsram, ret);
+		return ret;
+	}
+
+	/* Read back from the PMICs (MT6315 regmap is uncached). */
+	if (log)
+		dev_info(dev, "dvfs volt for %lu MHz: vgpu %d -> %d uV, vsram %d -> %d uV\n",
+			 freq / 1000000, vgpu_old,
+			 regulator_get_voltage(regs[0]), vsram_old,
+			 regulator_get_voltage(regs[1]));
+	return 0;
 }
 
 static int mt6893_opp_config_regulators(struct device *dev,
@@ -209,8 +263,8 @@ static int mt6893_opp_config_regulators(struct device *dev,
 {
 	struct panfrost_device *pfdev = dev_get_drvdata(dev);
 	struct panfrost_devfreq *pfdevfreq = &pfdev->pfdevfreq;
-	struct dev_pm_opp_supply new[2];
-	int vgpu_old, vsram_old, ret, i;
+	bool log = false;
+	int ret, i;
 
 	if (count != 2)
 		return -EINVAL;
@@ -218,48 +272,13 @@ static int mt6893_opp_config_regulators(struct device *dev,
 	if (old_opp == new_opp && pfdevfreq->mt6893_regs_enabled)
 		return 0;
 
-	ret = dev_pm_opp_get_supplies(new_opp, new);
-	if (ret)
-		return ret;
-	mt6893_boost(dev, regs, dev_pm_opp_get_freq(new_opp), new);
-
-	if ((int)new[1].u_volt - (int)new[0].u_volt < -100000 ||
-	    (int)new[1].u_volt - (int)new[0].u_volt > 300000) {
-		dev_err(dev, "OPP %lu: vsram %lu - vgpu %lu outside -100..+300 mV\n",
-			dev_pm_opp_get_freq(new_opp), new[1].u_volt,
-			new[0].u_volt);
-		return -EINVAL;
-	}
-
-	vgpu_old = regulator_get_voltage(regs[0]);
-	vsram_old = regulator_get_voltage(regs[1]);
-	if (vgpu_old < 0 || vsram_old < 0)
-		return vgpu_old < 0 ? vgpu_old : vsram_old;
-
-	if (new[0].u_volt >= vgpu_old) {
-		ret = mt6893_set_supply(regs[1], vsram_old, &new[1]);
-		if (!ret)
-			ret = mt6893_set_supply(regs[0], vgpu_old, &new[0]);
-	} else {
-		ret = mt6893_set_supply(regs[0], vgpu_old, &new[0]);
-		if (!ret)
-			ret = mt6893_set_supply(regs[1], vsram_old, &new[1]);
-	}
-	if (ret) {
-		dev_err(dev, "OPP %lu: set vgpu %lu / vsram %lu uV failed: %d\n",
-			dev_pm_opp_get_freq(new_opp), new[0].u_volt,
-			new[1].u_volt, ret);
-		return ret;
-	}
-
-	/* Read back from the PMICs (MT6315 regmap is uncached). */
 	if (pfdevfreq->mt6893_regs_enabled && READ_ONCE(panfrost_dvfs_log) > 0) {
 		WRITE_ONCE(panfrost_dvfs_log, READ_ONCE(panfrost_dvfs_log) - 1);
-		dev_info(dev, "dvfs volt for %lu MHz: vgpu %d -> %d uV, vsram %d -> %d uV\n",
-			 dev_pm_opp_get_freq(new_opp) / 1000000, vgpu_old,
-			 regulator_get_voltage(regs[0]), vsram_old,
-			 regulator_get_voltage(regs[1]));
+		log = true;
 	}
+	ret = mt6893_apply_opp_volts(dev, regs, new_opp, log);
+	if (ret)
+		return ret;
 
 	/*
 	 * mt6893_gpu_dt_rails_on() already holds both rails on.  Enable the
@@ -275,6 +294,7 @@ static int mt6893_opp_config_regulators(struct device *dev,
 				return ret;
 			}
 		}
+		pfdevfreq->mt6893_regs = regs;
 		pfdevfreq->mt6893_regs_enabled = true;
 		dev_info(dev, "GPU DVFS: vgpu %d uV, vsram %d uV\n",
 			 regulator_get_voltage(regs[0]),
@@ -338,6 +358,238 @@ static int mt6893_opp_set_config(struct panfrost_device *pfdev)
 	return ret < 0 ? ret : 0;
 }
 
+/*
+ * RP4-29: record every OPP's DT VGPU (the base the user offset is added to)
+ * and whether it is a turbo (overclock) step; an OPP whose DT voltage is
+ * outside [floor, ceiling] is disabled.  Returns the highest non-turbo rate
+ * (the boot max_freq), 0 if there is none.
+ */
+static unsigned long mt6893_oc_scan(struct panfrost_device *pfdev)
+{
+	struct panfrost_devfreq *pfdevfreq = &pfdev->pfdevfreq;
+	struct device *dev = pfdev->base.dev;
+	struct panfrost_mt6893_opp *opps;
+	unsigned long freq, stock_max = 0;
+	int count, n = 0;
+
+	count = dev_pm_opp_get_opp_count(dev);
+	if (count <= 0)
+		return 0;
+	opps = devm_kcalloc(dev, count, sizeof(*opps), GFP_KERNEL);
+	if (!opps)
+		return 0;
+
+	for (freq = 0; n < count; freq++) {
+		struct dev_pm_opp *opp = dev_pm_opp_find_freq_ceil(dev, &freq);
+		unsigned long uv;
+		bool turbo;
+
+		if (IS_ERR(opp))
+			break;
+		uv = dev_pm_opp_get_voltage(opp);
+		turbo = dev_pm_opp_is_turbo(opp);
+		dev_pm_opp_put(opp);
+
+		if (uv < MT6893_VGPU_FLOOR_UV || uv > MT6893_VGPU_CEIL_UV) {
+			dev_warn(dev, "OPP %lu Hz: vgpu %lu uV outside %d..%d uV, disabled\n",
+				 freq, uv, MT6893_VGPU_FLOOR_UV, MT6893_VGPU_CEIL_UV);
+			dev_pm_opp_disable(dev, freq);
+			count--;
+			continue;
+		}
+		opps[n].hz = freq;
+		opps[n].base_uv = uv;
+		opps[n].turbo = turbo;
+		if (!turbo)
+			stock_max = freq;
+		n++;
+	}
+
+	pfdevfreq->mt6893_opps = opps;
+	pfdevfreq->mt6893_nr_opps = n;
+	pfdevfreq->mt6893_stock_max = stock_max;
+	return stock_max;
+}
+
+/* Called with the devfreq lock held. */
+static int mt6893_oc_adjust_all(struct panfrost_device *pfdev, int offset_uv)
+{
+	struct panfrost_devfreq *pfdevfreq = &pfdev->pfdevfreq;
+	struct device *dev = pfdev->base.dev;
+	unsigned int i;
+	int ret;
+
+	for (i = 0; i < pfdevfreq->mt6893_nr_opps; i++) {
+		unsigned long v = mt6893_vgpu_for(pfdevfreq->mt6893_opps[i].base_uv,
+						  offset_uv);
+
+		ret = dev_pm_opp_adjust_voltage(dev, pfdevfreq->mt6893_opps[i].hz,
+						v, v, v);
+		if (ret)
+			return ret;
+	}
+	return 0;
+}
+
+static int mt6893_oc_set_offset(struct panfrost_device *pfdev, int offset_uv)
+{
+	struct panfrost_devfreq *pfdevfreq = &pfdev->pfdevfreq;
+	struct device *dev = pfdev->base.dev;
+	struct devfreq *df = pfdevfreq->devfreq;
+	struct dev_pm_opp *opp;
+	int old, ret;
+
+	if (!df || !pfdevfreq->mt6893_regs || !pfdevfreq->mt6893_opps)
+		return -ENODEV;
+
+	/* Serializes with devfreq retunes, thermal limits and suspend. */
+	mutex_lock(&df->lock);
+	old = pfdevfreq->mt6893_offset_uv;
+	ret = mt6893_oc_adjust_all(pfdev, offset_uv);
+	if (ret)
+		goto restore;
+
+	opp = dev_pm_opp_find_freq_exact(dev, pfdevfreq->current_frequency, true);
+	if (IS_ERR(opp)) {
+		ret = PTR_ERR(opp);
+		goto restore;
+	}
+	ret = mt6893_apply_opp_volts(dev, pfdevfreq->mt6893_regs, opp, true);
+	dev_pm_opp_put(opp);
+	if (ret)
+		goto restore;
+
+	pfdevfreq->mt6893_offset_uv = offset_uv;
+	mutex_unlock(&df->lock);
+	dev_info(dev, "vgpu offset %d -> %d uV (applied at %lu MHz)\n", old,
+		 offset_uv, pfdevfreq->current_frequency / 1000000);
+	return 0;
+
+restore:
+	dev_err(dev, "vgpu offset %d uV not applied (%d), keeping %d uV\n",
+		offset_uv, ret, old);
+	mt6893_oc_adjust_all(pfdev, old);
+	opp = dev_pm_opp_find_freq_exact(dev, pfdevfreq->current_frequency, true);
+	if (!IS_ERR(opp)) {
+		mt6893_apply_opp_volts(dev, pfdevfreq->mt6893_regs, opp, true);
+		dev_pm_opp_put(opp);
+	}
+	mutex_unlock(&df->lock);
+	return ret;
+}
+
+static ssize_t vgpu_offset_uv_show(struct device *dev,
+				   struct device_attribute *attr, char *buf)
+{
+	struct panfrost_device *pfdev = dev_get_drvdata(dev);
+
+	return sysfs_emit(buf, "%d\n", READ_ONCE(pfdev->pfdevfreq.mt6893_offset_uv));
+}
+
+static ssize_t vgpu_offset_uv_store(struct device *dev,
+				    struct device_attribute *attr,
+				    const char *buf, size_t len)
+{
+	struct panfrost_device *pfdev = dev_get_drvdata(dev);
+	int val, ret;
+
+	ret = kstrtoint(buf, 0, &val);
+	if (ret)
+		return ret;
+	if (val < MT6893_OFFSET_MIN_UV || val > MT6893_OFFSET_MAX_UV)
+		return -ERANGE;
+	/* Whole regulator steps, rounded towards 0. */
+	val -= val % MT6893_VSTEP_UV;
+
+	ret = mt6893_oc_set_offset(pfdev, val);
+	return ret ? ret : len;
+}
+static DEVICE_ATTR_RW(vgpu_offset_uv);
+
+static ssize_t stock_max_freq_show(struct device *dev,
+				   struct device_attribute *attr, char *buf)
+{
+	struct panfrost_device *pfdev = dev_get_drvdata(dev);
+
+	return sysfs_emit(buf, "%lu\n", pfdev->pfdevfreq.mt6893_stock_max);
+}
+static DEVICE_ATTR_RO(stock_max_freq);
+
+static ssize_t vgpu_table_show(struct device *dev,
+			       struct device_attribute *attr, char *buf)
+{
+	struct panfrost_device *pfdev = dev_get_drvdata(dev);
+	struct panfrost_devfreq *pfdevfreq = &pfdev->pfdevfreq;
+	int off = READ_ONCE(pfdevfreq->mt6893_offset_uv);
+	unsigned int i;
+	int len;
+
+	len = sysfs_emit(buf, "# offset %d uV (%d..%d, step %d); vgpu %d..%d uV; vsram max(%d, vgpu) <= %d uV\n"
+			 "# hz kind dt_vgpu_uv vgpu_uv vsram_uv\n",
+			 off, MT6893_OFFSET_MIN_UV, MT6893_OFFSET_MAX_UV,
+			 MT6893_VSTEP_UV, MT6893_VGPU_FLOOR_UV,
+			 MT6893_VGPU_CEIL_UV, MT6893_VSRAM_MIN_UV,
+			 MT6893_VSRAM_CEIL_UV);
+	for (i = 0; i < pfdevfreq->mt6893_nr_opps; i++) {
+		const struct panfrost_mt6893_opp *o = &pfdevfreq->mt6893_opps[i];
+		unsigned long v = mt6893_vgpu_for(o->base_uv, off);
+
+		len += sysfs_emit_at(buf, len, "%lu %s %lu %lu %lu\n", o->hz,
+				     o->turbo ? "oc" : "stock", o->base_uv, v,
+				     mt6893_vsram_for(v));
+	}
+	return len;
+}
+static DEVICE_ATTR_RO(vgpu_table);
+
+static struct attribute *mt6893_oc_attrs[] = {
+	&dev_attr_vgpu_offset_uv.attr,
+	&dev_attr_stock_max_freq.attr,
+	&dev_attr_vgpu_table.attr,
+	NULL
+};
+
+static const struct attribute_group mt6893_oc_group = {
+	.attrs = mt6893_oc_attrs,
+};
+
+/*
+ * After devfreq is up: cap max_freq at the highest stock OPP through the
+ * same user request that /sys/class/devfreq/.../max_freq writes (kHz), so
+ * userspace can raise it to a turbo OPP and lower it again; then publish
+ * the offset attributes.  Runs before the governor's first poll (50 ms).
+ */
+static void mt6893_oc_start(struct panfrost_device *pfdev,
+			    unsigned long stock_max)
+{
+	struct panfrost_devfreq *pfdevfreq = &pfdev->pfdevfreq;
+	struct device *dev = pfdev->base.dev;
+	struct devfreq *df = pfdevfreq->devfreq;
+	unsigned int i, nturbo = 0;
+	int ret;
+
+	for (i = 0; i < pfdevfreq->mt6893_nr_opps; i++)
+		nturbo += pfdevfreq->mt6893_opps[i].turbo;
+
+	if (stock_max && nturbo) {
+		ret = dev_pm_qos_update_request(&df->user_max_freq_req,
+						DIV_ROUND_UP(stock_max, 1000));
+		if (ret < 0)
+			dev_err(dev, "cannot cap max_freq at %lu Hz: %d\n",
+				stock_max, ret);
+	}
+
+	ret = devm_device_add_group(dev, &mt6893_oc_group);
+	if (ret)
+		dev_warn(dev, "no vgpu_offset_uv attributes: %d\n", ret);
+
+	dev_info(dev, "GPU OC: %u OPPs, %u turbo up to %lu MHz; max_freq %lu MHz; vgpu %d..%d uV\n",
+		 pfdevfreq->mt6893_nr_opps, nturbo,
+		 pfdevfreq->mt6893_nr_opps ?
+		 pfdevfreq->mt6893_opps[pfdevfreq->mt6893_nr_opps - 1].hz / 1000000 : 0,
+		 stock_max / 1000000, MT6893_VGPU_FLOOR_UV, MT6893_VGPU_CEIL_UV);
+}
+
 int panfrost_devfreq_init(struct panfrost_device *pfdev)
 {
 	int ret;
@@ -348,6 +600,8 @@ int panfrost_devfreq_init(struct panfrost_device *pfdev)
 	struct thermal_cooling_device *cooling;
 	struct panfrost_devfreq *pfdevfreq = &pfdev->pfdevfreq;
 	unsigned long freq = ULONG_MAX;
+	unsigned long stock_max = 0;
+	bool mt6893_oc = false;
 
 	if (pfdev->comp->num_supplies > 1) {
 		/*
@@ -362,9 +616,10 @@ int panfrost_devfreq_init(struct panfrost_device *pfdev)
 	if (ret)
 		return ret;
 
-	if (mt6893_dvfs_wanted(pfdev))
+	if (mt6893_dvfs_wanted(pfdev)) {
 		ret = mt6893_opp_set_config(pfdev);
-	else
+		mt6893_oc = !ret;
+	} else
 		ret = devm_pm_opp_set_regulators(dev, pfdev->comp->supply_names);
 	if (ret) {
 		/* Continue if the optional regulator is missing */
@@ -383,6 +638,9 @@ int panfrost_devfreq_init(struct panfrost_device *pfdev)
 		return ret;
 	}
 	pfdevfreq->opp_of_table_added = true;
+
+	if (mt6893_oc)
+		stock_max = mt6893_oc_scan(pfdev);
 
 	spin_lock_init(&pfdevfreq->lock);
 
@@ -438,6 +696,9 @@ int panfrost_devfreq_init(struct panfrost_device *pfdev)
 		return PTR_ERR(devfreq);
 	}
 	pfdevfreq->devfreq = devfreq;
+
+	if (mt6893_oc)
+		mt6893_oc_start(pfdev, stock_max);
 
 	cooling = devfreq_cooling_em_register(devfreq, NULL);
 	if (IS_ERR(cooling))

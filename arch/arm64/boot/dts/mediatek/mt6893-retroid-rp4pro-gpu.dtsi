@@ -17,24 +17,34 @@
  * and the stock kernel caps that SKU at OPP 8 = 836 MHz
  * (g_segment_max_opp_idx = 8).  848..886 MHz is the MT6893 SKU's range.
  *
- * vsram_others stays fixed at 750 mV (every OPP here has vsram 750 mV);
- * vsram - vgpu = 0..150 mV, inside the vendor's -100..+300 mV window.
- * 7_vbuck1 range 600..800 mV: the 600 mV floor is the 350 MHz OPP (the
- * preloader's clock), so the rail is never below it when panfrost enables
- * it.  The OPPs stop at 750 mV (836 MHz); the 800 mV ceiling (image 20) is
- * the stock MT6893 886 MHz signoff and only lets panfrost.vgpu_boost_uv
- * add margin, with vsram_others following vgpu above 750 mV (vendor rule
- * vsram = max(750 mV, vgpu)).  Both rails are GPU-only here.
+ * Overclock (RP4-29, research/gpu-overclock.md): the rows marked
+ * turbo-mode are above this SKU's stock maximum: the stock MT6893-SKU rows
+ * 848..886 MHz (vgpu = vsram = the stock signoff) and three experimental
+ * rows 899/912/925 MHz whose voltage extrapolates the stock curve at
+ * 1.25 mV/MHz above 886 MHz (stock top slope 1.0 mV/MHz), rounded up to the
+ * 6.25 mV step.  panfrost caps devfreq max_freq at the highest non-turbo
+ * row (836 MHz) at probe; only a userspace max_freq write reaches them.
+ * Above 886 MHz the mfgpll post divider must be /2 (VCO 1798..1850 MHz);
+ * /4 would put the VCO above the vendor's 3544 MHz.
+ *
+ * Rails: vsram follows the vendor rule vsram = max(750 mV, vgpu), so
+ * vsram - vgpu = 0..200 mV, inside the vendor's -100..+300 mV window.
+ * 7_vbuck1 550..850 mV: 550 mV = the lowest stock signoff (350 MHz,
+ * table 1) = panfrost's floor for the user offset; 850 mV = the hard
+ * ceiling (stock 886 MHz signoff 800 mV + 50 mV), the same constant as in
+ * panfrost_devfreq.c, so neither a DT row nor panfrost's vgpu_offset_uv can
+ * go higher (the buck itself reaches 1.19375 V).  vsram_others 750..850 mV
+ * (LDO range 0.5..1.29375 V).  Both rails are GPU-only here.
  */
 
 &mt6315_7_vbuck1 {
-	regulator-min-microvolt = <600000>;
-	regulator-max-microvolt = <800000>;
+	regulator-min-microvolt = <550000>;
+	regulator-max-microvolt = <850000>;
 };
 
 &mt_pmic_vsram_others_ldo_reg {
 	regulator-min-microvolt = <750000>;
-	regulator-max-microvolt = <800000>;
+	regulator-max-microvolt = <850000>;
 };
 
 / {
@@ -96,6 +106,48 @@
 			opp-hz = /bits/ 64 <836000000>;
 			opp-microvolt = <750000>, <750000>;
 		};
+		/* idx 6, MT6893 SKU */
+		opp-848000000 {
+			opp-hz = /bits/ 64 <848000000>;
+			opp-microvolt = <762500>, <762500>;
+			turbo-mode;
+		};
+		/* idx 4 */
+		opp-861000000 {
+			opp-hz = /bits/ 64 <861000000>;
+			opp-microvolt = <775000>, <775000>;
+			turbo-mode;
+		};
+		/* idx 2 */
+		opp-873000000 {
+			opp-hz = /bits/ 64 <873000000>;
+			opp-microvolt = <787500>, <787500>;
+			turbo-mode;
+		};
+		/* idx 0, MT6893 SKU maximum (VCO 3544 MHz at the vendor /4) */
+		opp-886000000 {
+			opp-hz = /bits/ 64 <886000000>;
+			opp-microvolt = <800000>, <800000>;
+			turbo-mode;
+		};
+		/* experimental: 800 + 1.25 * 13 = 816.25 -> 818.75 mV */
+		opp-899000000 {
+			opp-hz = /bits/ 64 <899000000>;
+			opp-microvolt = <818750>, <818750>;
+			turbo-mode;
+		};
+		/* experimental: 800 + 1.25 * 26 = 832.5 -> 837.5 mV */
+		opp-912000000 {
+			opp-hz = /bits/ 64 <912000000>;
+			opp-microvolt = <837500>, <837500>;
+			turbo-mode;
+		};
+		/* experimental: 800 + 1.25 * 39 = 848.75 -> 850 mV = ceiling */
+		opp-925000000 {
+			opp-hz = /bits/ 64 <925000000>;
+			opp-microvolt = <850000>, <850000>;
+			turbo-mode;
+		};
 	};
 };
 
@@ -114,7 +166,9 @@
 
 /*
  * GPU LVTS zones (empty in mt6893.dtsi): passive at 85 C (devfreq cooling,
- * step_wise walks the GPU down one OPP per 250 ms poll), hot 95 C, critical
+ * step_wise walks the GPU down one OPP per 250 ms poll; its lower limit 7
+ * = the number of turbo rows, so the first step caps at 836 MHz whatever
+ * max_freq is, instead of walking through no-op states above a stock cap), hot 95 C, critical
  * 110 C (orderly poweroff, as the CPU zones), and the fan's emergency
  * active trip at 90 C (20 C hysteresis -> full speed) as on the big-core
  * zones; below it userspace owns the fan (mt6893-retroid-rp4pro-fan-pwm.dtsi).
@@ -148,7 +202,7 @@
 &{/thermal-zones/gpu0-thermal/cooling-maps} {
 	map-gpu {
 		trip = <&gpu0_alert>;
-		cooling-device = <&mali THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+		cooling-device = <&mali 7 THERMAL_NO_LIMIT>;
 	};
 
 	map-fan-emergency {
@@ -186,7 +240,7 @@
 &{/thermal-zones/gpu1-thermal/cooling-maps} {
 	map-gpu {
 		trip = <&gpu1_alert>;
-		cooling-device = <&mali THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+		cooling-device = <&mali 7 THERMAL_NO_LIMIT>;
 	};
 
 	map-fan-emergency {
