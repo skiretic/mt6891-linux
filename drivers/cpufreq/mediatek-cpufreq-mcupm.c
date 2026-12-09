@@ -1310,6 +1310,13 @@ static const u8 band_guard[EEM_NR_BANDS] = {
 #define BAND_POLL_FAST_MS	100
 #define BAND_FAST_MC		65000
 #define BAND_FLAG_POLL_US	20000	/* how long a write waits to see the flag cleared */
+/*
+ * Switch logging: a domain's first switch at info, every later one at debug
+ * (dynamic debug), plus at most one info summary per domain per
+ * BAND_LOG_MS.  At the 82 C trip the big cluster flaps hot <-> mid every
+ * 0.4-2 s; one info line per switch flooded the log (RP4-31).
+ */
+#define BAND_LOG_MS		600000
 
 /* one band table per band, 64 vproc steps each, domain-major (set at probe) */
 static u16 band_tbl[EEM_NR_BANDS][NR_DVFS * NR_FREQ];
@@ -1324,6 +1331,8 @@ struct eem_band_dom {
 	s64 last_ms;
 	int last_from, last_to, last_dir;
 	int flag_us;		/* after the last write: -1 still set after BAND_FLAG_POLL_US */
+	unsigned long log_switches, log_writes;	/* at the last info line */
+	s64 log_ms;		/* time of the last info line */
 };
 
 static struct {
@@ -1511,6 +1520,54 @@ static void eem_band_stop(struct mcupm_cpufreq *m, const char *why)
 	dev_err(m->dev, "eem: run-time bands STOPPED: %s\n", why);
 }
 
+/*
+ * Domain @d has just switched from table @o to @n (eem_band_lock held).
+ * @first: its first switch since boot, logged at info; later switches go to
+ * dev_dbg, and an info summary follows once BAND_LOG_MS has passed since the
+ * domain's last info line.  debugfs eem_band keeps the counts and the last
+ * switch either way.
+ */
+static void eem_band_log(struct mcupm_cpufreq *m, int d, const u16 *o,
+			 const u16 *n, bool first)
+{
+	struct eem_band_dom *bd = &eb.d[d];
+	char what[128];
+
+	if (bd->last_dir)
+		scnprintf(what, sizeof(what),
+			  "table %s, OPP0 %u -> %u uV, OPP15 %u -> %u uV; flag %s",
+			  bd->last_dir > 0 ? "raised" : "lowered",
+			  o[0] * 6250, n[0] * 6250, o[NR_FREQ - 1] * 6250,
+			  n[NR_FREQ - 1] * 6250,
+			  bd->flag_us < 0 ? "still set after 20 ms" : "cleared by the firmware");
+	else
+		scnprintf(what, sizeof(what), "same table, nothing written");
+	if (first)
+		dev_info(m->dev, "eem: band %s %s -> %s (zones %d..%d mC%s): %s\n",
+			 dvfs_name[d], band_name[bd->last_from], band_name[bd->last_to],
+			 bd->tmin, bd->tmax, bd->tret ? ", a zone unreadable" : "", what);
+	else
+		dev_dbg(m->dev, "eem: band %s %s -> %s (zones %d..%d mC%s): %s\n",
+			dvfs_name[d], band_name[bd->last_from], band_name[bd->last_to],
+			bd->tmin, bd->tmax, bd->tret ? ", a zone unreadable" : "", what);
+
+	if (first) {
+		dev_info(m->dev, "eem: band %s: later switches at debug level, an info summary at most every %d s; counts in debugfs mtk-mcupm-cpufreq/eem_band\n",
+			 dvfs_name[d], BAND_LOG_MS / 1000);
+	} else if (bd->last_ms - bd->log_ms >= BAND_LOG_MS) {
+		dev_info(m->dev, "eem: band %s: %lu switches (%lu table writes) in the last %lld s, now %s (zones %d..%d mC); %lu switches since boot\n",
+			 dvfs_name[d], bd->switches - bd->log_switches,
+			 bd->writes - bd->log_writes,
+			 (bd->last_ms - bd->log_ms) / 1000,
+			 band_name[bd->band], bd->tmin, bd->tmax, bd->switches);
+	} else {
+		return;
+	}
+	bd->log_ms = bd->last_ms;
+	bd->log_switches = bd->switches;
+	bd->log_writes = bd->writes;
+}
+
 /* one domain to band @want; eem_band_lock held; false = bands stopped */
 static bool eem_band_switch(struct mcupm_cpufreq *m, int d, int want)
 {
@@ -1555,16 +1612,7 @@ static bool eem_band_switch(struct mcupm_cpufreq *m, int d, int want)
 	bd->last_from = from;
 	bd->last_to = want;
 	bd->last_dir = ret;
-	if (ret)
-		dev_info(m->dev, "eem: band %s %s -> %s (zones %d..%d mC%s): table %s, OPP0 %u -> %u uV, OPP15 %u -> %u uV; flag %s\n",
-			 dvfs_name[d], band_name[from], band_name[want], bd->tmin,
-			 bd->tmax, bd->tret ? ", a zone unreadable" : "",
-			 ret > 0 ? "raised" : "lowered", o[0] * 6250, n[0] * 6250,
-			 o[NR_FREQ - 1] * 6250, n[NR_FREQ - 1] * 6250,
-			 bd->flag_us < 0 ? "still set after 20 ms" : "cleared by the firmware");
-	else
-		dev_info(m->dev, "eem: band %s %s -> %s (zones %d..%d mC): same table, nothing written\n",
-			 dvfs_name[d], band_name[from], band_name[want], bd->tmin, bd->tmax);
+	eem_band_log(m, d, o, n, bd->switches == 1);
 	return true;
 }
 
