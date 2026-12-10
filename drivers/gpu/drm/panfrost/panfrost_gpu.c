@@ -402,26 +402,31 @@ static int panfrost_gpu_init_features(struct panfrost_device *pfdev)
 	return 0;
 }
 
+/* Both are called from the job interrupt handler too (job done). */
 void panfrost_cycle_counter_get(struct panfrost_device *pfdev)
 {
+	unsigned long flags;
+
 	if (atomic_inc_not_zero(&pfdev->cycle_counter.use_count))
 		return;
 
-	spin_lock(&pfdev->cycle_counter.lock);
+	spin_lock_irqsave(&pfdev->cycle_counter.lock, flags);
 	if (atomic_inc_return(&pfdev->cycle_counter.use_count) == 1)
 		gpu_write(pfdev, GPU_CMD, GPU_CMD_CYCLE_COUNT_START);
-	spin_unlock(&pfdev->cycle_counter.lock);
+	spin_unlock_irqrestore(&pfdev->cycle_counter.lock, flags);
 }
 
 void panfrost_cycle_counter_put(struct panfrost_device *pfdev)
 {
+	unsigned long flags;
+
 	if (atomic_add_unless(&pfdev->cycle_counter.use_count, -1, 1))
 		return;
 
-	spin_lock(&pfdev->cycle_counter.lock);
+	spin_lock_irqsave(&pfdev->cycle_counter.lock, flags);
 	if (atomic_dec_return(&pfdev->cycle_counter.use_count) == 0)
 		gpu_write(pfdev, GPU_CMD, GPU_CMD_CYCLE_COUNT_STOP);
-	spin_unlock(&pfdev->cycle_counter.lock);
+	spin_unlock_irqrestore(&pfdev->cycle_counter.lock, flags);
 }
 
 unsigned long long panfrost_cycle_counter_read(struct panfrost_device *pfdev)
