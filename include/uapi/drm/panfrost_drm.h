@@ -238,6 +238,15 @@ enum drm_panfrost_param {
 	DRM_PANFROST_PARAM_SELECTED_COHERENCY,
 };
 
+/*
+ * rp4pro, not upstream (number kept far from the enum above): how many jobs
+ * of one file the kernel may have on the GPU at the same time, job slots x
+ * jobs per slot. Kernels without this parameter (-EINVAL) warn in
+ * panfrost_mmu_as_get() once a file has more than three jobs on the GPU, so
+ * userspace that submits independent job chains has to keep to three there.
+ */
+#define DRM_PANFROST_PARAM_RP4PRO_AS_JOB_LIMIT	0x52503401
+
 enum drm_panfrost_gpu_coherency {
 	DRM_PANFROST_GPU_COHERENCY_ACE_LITE = 0,
 	DRM_PANFROST_GPU_COHERENCY_ACE = 1,
