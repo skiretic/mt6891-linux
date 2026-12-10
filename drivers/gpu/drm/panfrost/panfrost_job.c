@@ -9,6 +9,8 @@
 #include <linux/module.h>
 #include <linux/platform_device.h>
 #include <linux/pm_runtime.h>
+#include <linux/seq_file.h>
+#include <linux/slab.h>
 #include <linux/dma-resv.h>
 #include <drm/gpu_scheduler.h>
 #include <drm/panfrost_drm.h>
@@ -74,10 +76,62 @@ struct panfrost_queue_state {
 	u64 emit_seqno;
 };
 
+/*
+ * rp4pro (RP4-19): job latency statistics, debugfs dri/<dev>/job_latency.
+ * The handheld's kernel has no tracepoints, and what limits a frame made of
+ * many tiny jobs is the time between the jobs: done interrupt -> fence ->
+ * scheduler work -> next job on the hardware. Histograms of each step, per
+ * job slot, with the CPUs that did the work. Off (no timestamps taken) until
+ * 1 is written to the file; all of it is updated under job_lock.
+ */
+#define PANFROST_LAT_BUCKETS 16
+static const u32 panfrost_lat_bound_us[PANFROST_LAT_BUCKETS - 1] = {
+	1, 2, 3, 4, 6, 8, 12, 16, 24, 32, 48, 64, 128, 256, 1024
+};
+
+struct panfrost_lat_hist {
+	u64 sum_ns;
+	u32 n;
+	u32 bucket[PANFROST_LAT_BUCKETS];
+};
+
+struct panfrost_slot_stats {
+	u64 jobs;		/* jobs written to the hardware */
+	u64 queued_next;	/* ... while a job of the slot was still on it */
+	u64 last_irq_ns;	/* interrupt time of the slot's last done job */
+	/* last done fence of any slot -> run_job() entered (scheduler wakeup) */
+	struct panfrost_lat_hist wake;
+	/* run_job() entered -> JS_COMMAND_NEXT written */
+	struct panfrost_lat_hist submit;
+	/* slot found empty: its last job seen done -> next job written */
+	struct panfrost_lat_hist gap;
+	/* on the hardware (after the slot's previous job) -> interrupt seen */
+	struct panfrost_lat_hist hw;
+	/* interrupt seen (hard handler) -> done fence signalled */
+	struct panfrost_lat_hist done;
+};
+
+#define PANFROST_STAT_CPUS 16
+
+struct panfrost_job_stats {
+	bool on;
+	u64 since_ns;
+	u64 until_ns;		/* when stopped */
+	u64 last_done_ns;	/* last done fence signalled, any slot */
+	u64 irq_ns;		/* hard handler entry, taken by the next pass */
+	u64 pass_irq_ns;	/* interrupt time of the pass being handled */
+	u64 irqs;		/* handler runs that found work */
+	u64 passes;		/* passes over JOB_INT_RAWSTAT */
+	u32 done_cpu[PANFROST_STAT_CPUS];	/* per finished pass */
+	u32 submit_cpu[PANFROST_STAT_CPUS];	/* per job written */
+	struct panfrost_slot_stats slot[NUM_JOB_SLOTS];
+};
+
 struct panfrost_job_slot {
 	struct panfrost_queue_state queue[NUM_JOB_SLOTS];
 	spinlock_t job_lock;
 	int irq;
+	struct panfrost_job_stats stats;
 	/* Our own scheduler workqueues, see panfrost_submit_wq. */
 	struct workqueue_struct *submit_wq[NUM_JOB_SLOTS];
 };
@@ -238,6 +292,154 @@ panfrost_enqueue_job(struct panfrost_device *pfdev, int slot,
 	return 1;
 }
 
+static void panfrost_lat_add(struct panfrost_lat_hist *h, u64 ns)
+{
+	u32 us = div_u64(ns, NSEC_PER_USEC);
+	unsigned int i;
+
+	for (i = 0; i < PANFROST_LAT_BUCKETS - 1; i++) {
+		if (us < panfrost_lat_bound_us[i])
+			break;
+	}
+
+	h->bucket[i]++;
+	h->n++;
+	h->sum_ns += ns;
+}
+
+static unsigned int panfrost_stat_cpu(void)
+{
+	return min_t(unsigned int, raw_smp_processor_id(), PANFROST_STAT_CPUS - 1);
+}
+
+/* job_lock held, the job has just been written to subslot of js. */
+static void panfrost_job_stats_submit(struct panfrost_device *pfdev,
+				      struct panfrost_job *job, int js,
+				      unsigned int subslot)
+{
+	struct panfrost_job_stats *st = &pfdev->js->stats;
+	struct panfrost_slot_stats *ss = &st->slot[js];
+	u64 now;
+
+	job->lat_hw_ns = 0;
+	if (!st->on || !job->lat_run_ns)
+		return;
+
+	now = ktime_get_ns();
+	job->lat_hw_ns = now;
+	ss->jobs++;
+	if (subslot)
+		ss->queued_next++;
+	else if (ss->last_irq_ns && now > ss->last_irq_ns)
+		panfrost_lat_add(&ss->gap, now - ss->last_irq_ns);
+	if (job->lat_wake_ns)
+		panfrost_lat_add(&ss->wake, job->lat_wake_ns);
+	panfrost_lat_add(&ss->submit, now - job->lat_run_ns);
+	st->submit_cpu[panfrost_stat_cpu()]++;
+}
+
+/* job_lock held, the job's done fence has just been signalled. */
+static void panfrost_job_stats_done(struct panfrost_device *pfdev,
+				    struct panfrost_job *job)
+{
+	struct panfrost_job_stats *st = &pfdev->js->stats;
+	struct panfrost_slot_stats *ss;
+	u64 now, irq, start;
+
+	if (!st->on || !job->lat_hw_ns)
+		return;
+
+	ss = &st->slot[panfrost_job_get_slot(job)];
+	now = ktime_get_ns();
+	irq = st->pass_irq_ns ? st->pass_irq_ns : now;
+	start = max(job->lat_hw_ns, ss->last_irq_ns);
+	if (irq > start)
+		panfrost_lat_add(&ss->hw, irq - start);
+	if (now >= irq)
+		panfrost_lat_add(&ss->done, now - irq);
+	ss->last_irq_ns = irq;
+	WRITE_ONCE(st->last_done_ns, now);
+	job->lat_hw_ns = 0;
+}
+
+void panfrost_job_stats_set(struct panfrost_device *pfdev, bool on)
+{
+	struct panfrost_job_stats *st = &pfdev->js->stats;
+	unsigned long flags;
+
+	spin_lock_irqsave(&pfdev->js->job_lock, flags);
+	if (on) {
+		memset(st, 0, sizeof(*st));
+		st->since_ns = ktime_get_ns();
+	} else if (st->on) {
+		st->until_ns = ktime_get_ns();
+	}
+	WRITE_ONCE(st->on, on);
+	spin_unlock_irqrestore(&pfdev->js->job_lock, flags);
+}
+
+static void panfrost_lat_show(struct seq_file *m, int js, const char *name,
+			      const struct panfrost_lat_hist *h)
+{
+	u64 mean_ns = h->n ? div_u64(h->sum_ns, h->n) : 0;
+	unsigned int i;
+
+	seq_printf(m, "js%d %-6s n=%u mean_us=%llu.%llu |", js, name, h->n,
+		   mean_ns / 1000, (mean_ns % 1000) / 100);
+	for (i = 0; i < PANFROST_LAT_BUCKETS; i++)
+		seq_printf(m, " %u", h->bucket[i]);
+	seq_putc(m, '\n');
+}
+
+void panfrost_job_stats_show(struct panfrost_device *pfdev, struct seq_file *m)
+{
+	struct panfrost_job_stats *st;
+	unsigned long flags;
+	unsigned int i;
+	u64 end;
+
+	st = kmalloc(sizeof(*st), GFP_KERNEL);
+	if (!st)
+		return;
+
+	spin_lock_irqsave(&pfdev->js->job_lock, flags);
+	*st = pfdev->js->stats;
+	spin_unlock_irqrestore(&pfdev->js->job_lock, flags);
+
+	end = st->on ? ktime_get_ns() : st->until_ns;
+	seq_printf(m, "job latency statistics: %s, %llu ms (write 1 = start from zero, 0 = stop)\n",
+		   st->on ? "on" : "off",
+		   st->since_ns ? div_u64(end - st->since_ns, NSEC_PER_MSEC) : 0);
+	seq_printf(m, "job_irq_hard=%d submit_wq=%u job_irq=%d jobs_per_slot=%u\n",
+		   panfrost_job_irq_hard, panfrost_submit_wq, pfdev->js->irq,
+		   pfdev->js->queue[0].sched.credit_limit);
+	seq_printf(m, "irqs=%llu passes=%llu\n", st->irqs, st->passes);
+	seq_puts(m, "done_cpu");
+	for (i = 0; i < PANFROST_STAT_CPUS; i++)
+		seq_printf(m, " %u", st->done_cpu[i]);
+	seq_puts(m, "\nsubmit_cpu");
+	for (i = 0; i < PANFROST_STAT_CPUS; i++)
+		seq_printf(m, " %u", st->submit_cpu[i]);
+	seq_puts(m, "\nbuckets_us_below");
+	for (i = 0; i < PANFROST_LAT_BUCKETS - 1; i++)
+		seq_printf(m, " %u", panfrost_lat_bound_us[i]);
+	seq_puts(m, " inf\n");
+
+	for (i = 0; i < NUM_JOB_SLOTS; i++) {
+		const struct panfrost_slot_stats *ss = &st->slot[i];
+
+		seq_printf(m, "js%u %s: jobs=%llu queued_next=%llu\n", i,
+			   panfrost_engine_names[i], ss->jobs, ss->queued_next);
+		panfrost_lat_show(m, i, "wake", &ss->wake);
+		panfrost_lat_show(m, i, "submit", &ss->submit);
+		panfrost_lat_show(m, i, "gap", &ss->gap);
+		panfrost_lat_show(m, i, "hw", &ss->hw);
+		panfrost_lat_show(m, i, "done", &ss->done);
+	}
+
+	kfree(st);
+}
+
 static int panfrost_job_hw_submit(struct panfrost_job *job, int js)
 {
 	struct panfrost_device *pfdev = job->pfdev;
@@ -305,6 +507,7 @@ static int panfrost_job_hw_submit(struct panfrost_job *job, int js)
 		}
 
 		job_write(pfdev, JS_COMMAND_NEXT(js), JS_COMMAND_START);
+		panfrost_job_stats_submit(pfdev, job, js, subslot);
 		dev_dbg(pfdev->base.dev,
 			"JS: Submitting atom %p to js[%d][%d] with head=0x%llx AS %d",
 			job, js, subslot, jc_head, cfg & 0xf);
@@ -440,6 +643,15 @@ static struct dma_fence *panfrost_job_run(struct drm_sched_job *sched_job)
 	struct dma_fence *fence = NULL;
 	int ret;
 
+	job->lat_run_ns = 0;
+	if (READ_ONCE(pfdev->js->stats.on)) {
+		u64 last_done = READ_ONCE(pfdev->js->stats.last_done_ns);
+
+		job->lat_run_ns = ktime_get_ns();
+		job->lat_wake_ns = (last_done && job->lat_run_ns > last_done) ?
+				   job->lat_run_ns - last_done : 0;
+	}
+
 	if (job->ctx->destroyed)
 		return ERR_PTR(-ECANCELED);
 
@@ -534,8 +746,10 @@ static void panfrost_job_handle_err(struct panfrost_device *pfdev,
 	panfrost_mmu_as_put(pfdev, job->mmu);
 	panfrost_devfreq_record_idle(&pfdev->pfdevfreq);
 
-	if (signal_fence)
+	if (signal_fence) {
 		dma_fence_signal_locked(job->done_fence);
+		panfrost_job_stats_done(pfdev, job);
+	}
 
 	pm_runtime_put_autosuspend(pfdev->base.dev);
 
@@ -556,6 +770,7 @@ static void panfrost_jm_handle_done(struct panfrost_device *pfdev,
 	panfrost_devfreq_record_idle(&pfdev->pfdevfreq);
 
 	dma_fence_signal_locked(job->done_fence);
+	panfrost_job_stats_done(pfdev, job);
 	pm_runtime_put_autosuspend(pfdev->base.dev);
 }
 
@@ -668,16 +883,32 @@ static void panfrost_jm_handle_irq(struct panfrost_device *pfdev, u32 status)
 static void panfrost_jm_handle_irqs(struct panfrost_device *pfdev,
 				    unsigned int passes)
 {
+	struct panfrost_job_stats *st = &pfdev->js->stats;
 	u32 status = job_read(pfdev, JOB_INT_RAWSTAT);
+	bool first = true;
 	unsigned long flags;
 
 	while (status && passes--) {
 		pm_runtime_mark_last_busy(pfdev->base.dev);
 
 		spin_lock_irqsave(&pfdev->js->job_lock, flags);
+		if (st->on) {
+			/*
+			 * First pass: what the hard handler saw. Later
+			 * passes: jobs that finished meanwhile, seen now.
+			 */
+			st->pass_irq_ns = first ? READ_ONCE(st->irq_ns) : 0;
+			if (!st->pass_irq_ns)
+				st->pass_irq_ns = ktime_get_ns();
+			WRITE_ONCE(st->irq_ns, 0);
+			st->irqs += first;
+			st->passes++;
+			st->done_cpu[panfrost_stat_cpu()]++;
+		}
 		panfrost_jm_handle_irq(pfdev, status);
 		spin_unlock_irqrestore(&pfdev->js->job_lock, flags);
 		status = job_read(pfdev, JOB_INT_RAWSTAT);
+		first = false;
 	}
 }
 
@@ -929,6 +1160,9 @@ static irqreturn_t panfrost_jm_irq_handler(int irq, void *data)
 	status = job_read(pfdev, JOB_INT_STAT);
 	if (!status)
 		return IRQ_NONE;
+
+	if (READ_ONCE(pfdev->js->stats.on))
+		WRITE_ONCE(pfdev->js->stats.irq_ns, ktime_get_ns());
 
 	if (READ_ONCE(panfrost_job_irq_hard)) {
 		/*

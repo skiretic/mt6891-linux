@@ -38,6 +38,11 @@ struct panfrost_job {
 	bool is_profiled;
 	ktime_t start_time;
 	u64 start_cycles;
+
+	/* Job latency statistics (debugfs job_latency), 0 = not sampled */
+	u64 lat_run_ns;		/* run_job() entered */
+	u64 lat_wake_ns;	/* last done fence before that -> run_job() */
+	u64 lat_hw_ns;		/* written to the hardware */
 };
 
 struct panfrost_js_ctx {
@@ -77,5 +82,9 @@ u32 panfrost_job_hard_stop_as(struct panfrost_device *pfdev, int as);
 int panfrost_job_get_slot(struct panfrost_job *job);
 int panfrost_job_push(struct panfrost_job *job);
 void panfrost_job_put(struct panfrost_job *job);
+
+struct seq_file;
+void panfrost_job_stats_show(struct panfrost_device *pfdev, struct seq_file *m);
+void panfrost_job_stats_set(struct panfrost_device *pfdev, bool on);
 
 #endif

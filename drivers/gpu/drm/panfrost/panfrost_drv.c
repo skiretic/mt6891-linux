@@ -7,6 +7,7 @@
 #include <asm/arch_timer.h>
 #endif
 
+#include <linux/debugfs.h>
 #include <linux/module.h>
 #include <linux/of.h>
 #include <linux/pagemap.h>
@@ -921,10 +922,39 @@ static void panfrost_sched_debugfs_init(struct drm_minor *minor)
 				 minor->debugfs_root, minor);
 }
 
+/* rp4pro (RP4-19): job latency statistics, see panfrost_job.c */
+static int panfrost_job_latency_show(struct seq_file *m, void *arg)
+{
+	struct drm_device *ddev = m->private;
+
+	panfrost_job_stats_show(to_panfrost_device(ddev), m);
+	return 0;
+}
+
+static ssize_t panfrost_job_latency_write(struct file *file,
+					  const char __user *ubuf,
+					  size_t len, loff_t *offp)
+{
+	struct seq_file *m = file->private_data;
+	struct drm_device *ddev = m->private;
+	bool on;
+	int ret;
+
+	ret = kstrtobool_from_user(ubuf, len, &on);
+	if (ret)
+		return ret;
+
+	panfrost_job_stats_set(to_panfrost_device(ddev), on);
+	return len;
+}
+DEFINE_SHOW_STORE_ATTRIBUTE(panfrost_job_latency);
+
 static void panfrost_debugfs_init(struct drm_minor *minor)
 {
 	panthor_gems_debugfs_init(minor);
 	panfrost_sched_debugfs_init(minor);
+	debugfs_create_file("job_latency", 0600, minor->debugfs_root,
+			    minor->dev, &panfrost_job_latency_fops);
 }
 #endif
 
