@@ -42,6 +42,25 @@ module_param_named(job_irq_hard, panfrost_job_irq_hard, bool, 0644);
 MODULE_PARM_DESC(job_irq_hard,
 		 "Finish jobs in the hard IRQ handler, not the IRQ thread (rp4pro, default 0)");
 
+/*
+ * rp4pro (RP4-19): which workqueue runs the schedulers' run_job/free_job
+ * work. Read when the device is probed.
+ *   0  upstream: one ordered, unbound workqueue per job slot (allocated by
+ *      drm_sched). The worker runs wherever the CPU scheduler puts it.
+ *   1  one per-CPU workqueue for all slots: the work runs on the CPU that
+ *      queued it, i.e. for a job started by a fence the CPU that handled the
+ *      job interrupt, with no second CPU to wake.
+ *   2  as 0, workers at high priority (nice -20).
+ *   3  as 1, workers at high priority.
+ * With 1 and 3 the run_job and free_job work of a slot can run at the same
+ * time on two CPUs (as with nouveau's scheduler workqueue); they share
+ * nothing in this driver.
+ */
+static unsigned int panfrost_submit_wq;
+module_param_named(submit_wq, panfrost_submit_wq, uint, 0444);
+MODULE_PARM_DESC(submit_wq,
+		 "Scheduler workqueue: 0 upstream, 1 per-CPU, 2 high priority, 3 per-CPU + high priority (rp4pro, default 0)");
+
 /* Passes over JOB_INT_RAWSTAT per hard interrupt, see panfrost_jm_irq_handler(). */
 #define PANFROST_JOB_HARDIRQ_PASSES 4
 
@@ -59,6 +78,8 @@ struct panfrost_job_slot {
 	struct panfrost_queue_state queue[NUM_JOB_SLOTS];
 	spinlock_t job_lock;
 	int irq;
+	/* Our own scheduler workqueues, see panfrost_submit_wq. */
+	struct workqueue_struct *submit_wq[NUM_JOB_SLOTS];
 };
 
 static struct panfrost_job *
@@ -928,6 +949,61 @@ static irqreturn_t panfrost_jm_irq_handler(int irq, void *data)
 	return IRQ_WAKE_THREAD;
 }
 
+static void panfrost_jm_free_submit_wqs(struct panfrost_device *pfdev)
+{
+	struct panfrost_job_slot *js = pfdev->js;
+	int j;
+
+	/* The per-CPU workqueue is shared by the slots. */
+	for (j = 0; j < NUM_JOB_SLOTS; j++) {
+		if (js->submit_wq[j] && (!j || js->submit_wq[j] != js->submit_wq[0]))
+			destroy_workqueue(js->submit_wq[j]);
+	}
+	memset(js->submit_wq, 0, sizeof(js->submit_wq));
+}
+
+static int panfrost_jm_alloc_submit_wqs(struct panfrost_device *pfdev)
+{
+	struct panfrost_job_slot *js = pfdev->js;
+	unsigned int mode = panfrost_submit_wq;
+	unsigned int prio = (mode & 2) ? WQ_HIGHPRI : 0;
+	int j;
+
+	if (!mode)
+		return 0;
+
+	if (mode > 3) {
+		dev_warn(pfdev->base.dev, "submit_wq=%u unknown, using 0\n", mode);
+		return 0;
+	}
+
+	for (j = 0; j < NUM_JOB_SLOTS; j++) {
+		if (mode & 1) {
+			if (!j)
+				js->submit_wq[0] =
+					alloc_workqueue("panfrost-submit",
+							WQ_PERCPU | WQ_MEM_RECLAIM | prio, 0);
+			else
+				js->submit_wq[j] = js->submit_wq[0];
+		} else {
+			js->submit_wq[j] =
+				alloc_ordered_workqueue("panfrost-%s",
+							WQ_MEM_RECLAIM | prio,
+							panfrost_engine_names[j]);
+		}
+
+		if (!js->submit_wq[j]) {
+			panfrost_jm_free_submit_wqs(pfdev);
+			return -ENOMEM;
+		}
+	}
+
+	dev_info(pfdev->base.dev, "scheduler workqueue: %s%s (submit_wq=%u)\n",
+		 (mode & 1) ? "per-CPU" : "ordered per slot",
+		 prio ? ", high priority" : "", mode);
+	return 0;
+}
+
 int panfrost_jm_init(struct panfrost_device *pfdev)
 {
 	struct drm_sched_init_args args = {
@@ -976,9 +1052,15 @@ int panfrost_jm_init(struct panfrost_device *pfdev)
 		return -ENOMEM;
 	args.timeout_wq = pfdev->reset.wq;
 
+	ret = panfrost_jm_alloc_submit_wqs(pfdev);
+	if (ret)
+		goto err_wqs;
+
 	for (j = 0; j < NUM_JOB_SLOTS; j++) {
 		js->queue[j].fence_context = dma_fence_context_alloc(1);
 		args.name = panfrost_engine_names[j];
+		/* NULL: drm_sched allocates its own ordered workqueue */
+		args.submit_wq = js->submit_wq[j];
 
 		ret = drm_sched_init(&js->queue[j].sched, &args);
 		if (ret) {
@@ -996,6 +1078,8 @@ err_sched:
 	for (j--; j >= 0; j--)
 		drm_sched_fini(&js->queue[j].sched);
 
+err_wqs:
+	panfrost_jm_free_submit_wqs(pfdev);
 	destroy_workqueue(pfdev->reset.wq);
 	return ret;
 }
@@ -1011,6 +1095,7 @@ void panfrost_jm_fini(struct panfrost_device *pfdev)
 		drm_sched_fini(&js->queue[j].sched);
 	}
 
+	panfrost_jm_free_submit_wqs(pfdev);
 	cancel_work_sync(&pfdev->reset.work);
 	destroy_workqueue(pfdev->reset.wq);
 }
