@@ -22,6 +22,7 @@
 
 #include "panfrost_device.h"
 #include "panfrost_drv.h"
+#include "panfrost_features.h"
 #include "panfrost_gem.h"
 #include "panfrost_mmu.h"
 #include "panfrost_job.h"
@@ -118,6 +119,13 @@ static int panfrost_ioctl_get_param(struct drm_device *ddev, void *data, struct 
 
 		if (panfrost_high_prio_allowed(file))
 			param->value |= BIT(PANFROST_JM_CTX_PRIORITY_HIGH);
+		break;
+
+	case DRM_PANFROST_PARAM_RP4PRO_AS_JOB_LIMIT:
+		/* Same condition as the credit limit in panfrost_jm_init(). */
+		param->value = NUM_JOB_SLOTS *
+			(panfrost_has_hw_feature(pfdev, HW_FEATURE_JOBCHAIN_DISAMBIGUATION) ?
+			 PANFROST_JOBS_PER_SLOT : 1);
 		break;
 
 	default:

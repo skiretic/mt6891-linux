@@ -385,9 +385,12 @@ int panfrost_mmu_as_get(struct panfrost_device *pfdev, struct panfrost_mmu *mmu)
 
 		/*
 		 * AS can be retained by active jobs or a perfcnt context,
-		 * hence the '+ 1' here.
+		 * hence the '+ 1' here. The scheduler keeps up to
+		 * PANFROST_JOBS_PER_SLOT jobs of a slot on the hardware (the
+		 * running one and the one in JS_HEAD_NEXT, see
+		 * panfrost_jm_init()), and all of them can belong to one file.
 		 */
-		WARN_ON(en >= (NUM_JOB_SLOTS + 1));
+		WARN_ON(en > (NUM_JOB_SLOTS * PANFROST_JOBS_PER_SLOT + 1));
 
 		list_move(&mmu->list, &pfdev->as_lru_list);
 

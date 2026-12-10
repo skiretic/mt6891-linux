@@ -47,6 +47,9 @@ struct panfrost_js_ctx {
 
 #define NUM_JOB_SLOTS 3
 
+/* Jobs of one slot on the hardware: the running one and JS_HEAD_NEXT. */
+#define PANFROST_JOBS_PER_SLOT 2
+
 struct panfrost_jm_ctx {
 	struct kref refcnt;
 	bool destroyed;
