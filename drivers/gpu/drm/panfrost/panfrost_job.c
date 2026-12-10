@@ -6,6 +6,7 @@
 #include <linux/interrupt.h>
 #include <linux/io.h>
 #include <linux/iopoll.h>
+#include <linux/module.h>
 #include <linux/platform_device.h>
 #include <linux/pm_runtime.h>
 #include <linux/dma-resv.h>
@@ -30,6 +31,21 @@
 
 #define job_write(dev, reg, data) writel(data, dev->iomem + (reg))
 #define job_read(dev, reg) readl(dev->iomem + (reg))
+
+/*
+ * rp4pro (RP4-19): finish jobs in the hard interrupt handler instead of the
+ * IRQ thread. A done job then signals its fence (and wakes the scheduler of
+ * the jobs that wait for it) without the thread wakeup in between, which
+ * matters when the jobs are a few microseconds long. Can be switched at any
+ * time; 0 = upstream behaviour.
+ */
+static bool panfrost_job_irq_hard;
+module_param_named(job_irq_hard, panfrost_job_irq_hard, bool, 0644);
+MODULE_PARM_DESC(job_irq_hard,
+		 "Finish jobs in the hard IRQ handler, not the IRQ thread (rp4pro, default 0)");
+
+/* Passes over JOB_INT_RAWSTAT per hard interrupt, see panfrost_jm_irq_handler(). */
+#define PANFROST_JOB_HARDIRQ_PASSES 4
 
 const char * const panfrost_engine_names[] = {
 	"fragment", "vertex-tiler", "compute-only"
@@ -207,6 +223,7 @@ static int panfrost_job_hw_submit(struct panfrost_job *job, int js)
 {
 	struct panfrost_device *pfdev = job->pfdev;
 	unsigned int subslot;
+	unsigned long flags;
 	u32 cfg;
 	u64 jc_head = job->jc;
 	int ret;
@@ -253,7 +270,7 @@ static int panfrost_job_hw_submit(struct panfrost_job *job, int js)
 
 	/* GO ! */
 
-	spin_lock(&pfdev->js->job_lock);
+	spin_lock_irqsave(&pfdev->js->job_lock, flags);
 	subslot = panfrost_enqueue_job(pfdev, js, job);
 	/* Don't queue the job if a reset is in progress */
 	if (!atomic_read(&pfdev->reset.pending)) {
@@ -273,7 +290,7 @@ static int panfrost_job_hw_submit(struct panfrost_job *job, int js)
 			"JS: Submitting atom %p to js[%d][%d] with head=0x%llx AS %d",
 			job, js, subslot, jc_head, cfg & 0xf);
 	}
-	spin_unlock(&pfdev->js->job_lock);
+	spin_unlock_irqrestore(&pfdev->js->job_lock, flags);
 
 	return 0;
 
@@ -624,16 +641,23 @@ static void panfrost_jm_handle_irq(struct panfrost_device *pfdev, u32 status)
 	}
 }
 
-static void panfrost_jm_handle_irqs(struct panfrost_device *pfdev)
+/*
+ * job_lock is also the lock of the job fences, which the dma_fence core takes
+ * with interrupts off from any context, and this runs in the hard interrupt
+ * handler when job_irq_hard is set: every user disables interrupts.
+ */
+static void panfrost_jm_handle_irqs(struct panfrost_device *pfdev,
+				    unsigned int passes)
 {
 	u32 status = job_read(pfdev, JOB_INT_RAWSTAT);
+	unsigned long flags;
 
-	while (status) {
+	while (status && passes--) {
 		pm_runtime_mark_last_busy(pfdev->base.dev);
 
-		spin_lock(&pfdev->js->job_lock);
+		spin_lock_irqsave(&pfdev->js->job_lock, flags);
 		panfrost_jm_handle_irq(pfdev, status);
-		spin_unlock(&pfdev->js->job_lock);
+		spin_unlock_irqrestore(&pfdev->js->job_lock, flags);
 		status = job_read(pfdev, JOB_INT_RAWSTAT);
 	}
 }
@@ -664,6 +688,7 @@ panfrost_reset(struct panfrost_device *pfdev,
 	       struct drm_sched_job *bad)
 {
 	u32 js_state, js_state_mask = 0xffffffff;
+	unsigned long flags;
 	unsigned int i, j;
 	bool cookie;
 	int ret;
@@ -713,7 +738,7 @@ panfrost_reset(struct panfrost_device *pfdev,
 		dev_err(pfdev->base.dev, "Soft-stop failed\n");
 
 	/* Handle the remaining interrupts before we reset. */
-	panfrost_jm_handle_irqs(pfdev);
+	panfrost_jm_handle_irqs(pfdev, UINT_MAX);
 
 	/* Remaining interrupts have been handled, but we might still have
 	 * stuck jobs. Let's make sure the PM counters stay balanced by
@@ -722,7 +747,7 @@ panfrost_reset(struct panfrost_device *pfdev,
 	 * Let's also make sure the cycle counting register's refcnt is
 	 * kept balanced to prevent it from running forever
 	 */
-	spin_lock(&pfdev->js->job_lock);
+	spin_lock_irqsave(&pfdev->js->job_lock, flags);
 	for (i = 0; i < NUM_JOB_SLOTS; i++) {
 		for (j = 0; j < ARRAY_SIZE(pfdev->jobs[0]) && pfdev->jobs[i][j]; j++) {
 			if (pfdev->jobs[i][j]->requirements & PANFROST_JD_REQ_CYCLE_COUNT ||
@@ -733,7 +758,7 @@ panfrost_reset(struct panfrost_device *pfdev,
 		}
 	}
 	memset(pfdev->jobs, 0, sizeof(pfdev->jobs));
-	spin_unlock(&pfdev->js->job_lock);
+	spin_unlock_irqrestore(&pfdev->js->job_lock, flags);
 
 	/* Proceed with reset now. */
 	panfrost_device_reset(pfdev, false);
@@ -865,7 +890,7 @@ static irqreturn_t panfrost_jm_irq_handler_thread(int irq, void *data)
 {
 	struct panfrost_device *pfdev = data;
 
-	panfrost_jm_handle_irqs(pfdev);
+	panfrost_jm_handle_irqs(pfdev, UINT_MAX);
 
 	/* Enable interrupts only if we're not about to get suspended */
 	if (!test_bit(PANFROST_COMP_BIT_JOB, pfdev->is_suspended))
@@ -885,6 +910,21 @@ static irqreturn_t panfrost_jm_irq_handler(int irq, void *data)
 	status = job_read(pfdev, JOB_INT_STAT);
 	if (!status)
 		return IRQ_NONE;
+
+	if (READ_ONCE(panfrost_job_irq_hard)) {
+		/*
+		 * Everything the thread does is allowed here: register
+		 * access, fence signalling, an asynchronous runtime PM put
+		 * and, on a fault, a log line and the scheduler's timeout
+		 * work. The interrupt stays unmasked; it is level triggered,
+		 * so what is still pending after the bounded number of passes
+		 * (jobs that finished while we were here) raises it again.
+		 * The mask is zero while the thread runs or a reset is in
+		 * progress, so this cannot run next to either.
+		 */
+		panfrost_jm_handle_irqs(pfdev, PANFROST_JOB_HARDIRQ_PASSES);
+		return IRQ_HANDLED;
+	}
 
 	job_write(pfdev, JOB_INT_MASK, 0);
 	return IRQ_WAKE_THREAD;
@@ -1024,10 +1064,11 @@ void panfrost_jm_close(struct drm_file *file)
  */
 u32 panfrost_job_hard_stop_as(struct panfrost_device *pfdev, int as)
 {
+	unsigned long flags;
 	u32 stopped = 0;
 	int js;
 
-	spin_lock(&pfdev->js->job_lock);
+	spin_lock_irqsave(&pfdev->js->job_lock, flags);
 	for (js = 0; js < NUM_JOB_SLOTS; js++) {
 		u32 status = job_read(pfdev, JS_STATUS(js));
 		u32 cfg = job_read(pfdev, JS_CONFIG(js));
@@ -1037,7 +1078,7 @@ u32 panfrost_job_hard_stop_as(struct panfrost_device *pfdev, int as)
 		job_write(pfdev, JS_COMMAND(js), JS_COMMAND_HARD_STOP);
 		stopped |= BIT(js);
 	}
-	spin_unlock(&pfdev->js->job_lock);
+	spin_unlock_irqrestore(&pfdev->js->job_lock, flags);
 
 	return stopped;
 }
@@ -1165,6 +1206,7 @@ int panfrost_jm_ctx_destroy(struct drm_file *file, u32 handle)
 	struct panfrost_file_priv *priv = file->driver_priv;
 	struct panfrost_device *pfdev = priv->pfdev;
 	struct panfrost_jm_ctx *jm_ctx;
+	unsigned long flags;
 
 	jm_ctx = xa_erase(&priv->jm_ctxs, handle);
 	if (!jm_ctx)
@@ -1173,7 +1215,7 @@ int panfrost_jm_ctx_destroy(struct drm_file *file, u32 handle)
 	jm_ctx->destroyed = true;
 
 	/* Kill in-flight jobs */
-	spin_lock(&pfdev->js->job_lock);
+	spin_lock_irqsave(&pfdev->js->job_lock, flags);
 	for (u32 i = 0; i < ARRAY_SIZE(jm_ctx->slot_entity); i++) {
 		struct drm_sched_entity *entity = &jm_ctx->slot_entity[i];
 
@@ -1207,7 +1249,7 @@ int panfrost_jm_ctx_destroy(struct drm_file *file, u32 handle)
 			job->engine_usage = NULL;
 		}
 	}
-	spin_unlock(&pfdev->js->job_lock);
+	spin_unlock_irqrestore(&pfdev->js->job_lock, flags);
 
 	panfrost_jm_ctx_put(jm_ctx);
 	return 0;
