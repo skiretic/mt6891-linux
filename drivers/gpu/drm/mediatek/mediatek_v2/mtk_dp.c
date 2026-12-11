@@ -282,6 +282,7 @@ static struct {
 	struct device *codec_dev;
 	bool plugged;
 	bool on;		/* audio packets enabled in the DPTX */
+	bool pg;		/* test: the DPTX's own audio pattern */
 } rp4_audio;
 
 static void mtk_dp_rp4_audio_apply(struct mtk_dp *mtk_dp, const char *why)
@@ -302,8 +303,10 @@ static void mtk_dp_rp4_audio_apply(struct mtk_dp *mtk_dp, const char *why)
 			mtk_dp->info.audio_config, mtk_dp->video_enable,
 			mtk_dp->info.audio_caps);
 	if (on) {
+		/* also selects the AFE again after an "audiopg" test */
 		mdrv_DPTx_I2S_Audio_Config(mtk_dp);
 		mdrv_DPTx_I2S_Audio_Enable(mtk_dp, true);
+		rp4_audio.pg = false;
 	} else if (rp4_audio.on) {
 		mdrv_DPTx_I2S_Audio_Enable(mtk_dp, false);
 	}
@@ -4440,19 +4443,70 @@ static void mtk_dp_rp4_audio_register(struct mtk_dp *mtk_dp)
  *                            clone used on 34dp, DPTX + TVDPLL alone).
  *   "regs" / "larb"          34dp2: read-only register dump of the external
  *                            path / the SMI larb MMU bits (mtk_dp_intf.c).
+ *   "audiopg" / "noaudiopg"  RP4-51: 48 kHz stereo from the DPTX's own audio
+ *                            pattern generator instead of the AFE, unmuted,
+ *                            on the trained link.  Sound from the monitor
+ *                            with no ALSA stream = audio packets, InfoFrame
+ *                            and M divider are right and a silent PCM is the
+ *                            AFE side's fault.  Silence proves less: whether
+ *                            the generator needs the AFE clocks is not known.
+ *                            "noaudiopg" (or any ALSA stream start, or a
+ *                            retrain) returns to the AFE.
  */
 void mtk_dp_intf_rp4_dump(bool larb);	/* mtk_dp_intf.c */
+
+static int mtk_dp_rp4_audio_pg(struct mtk_dp *mtk_dp, bool on)
+{
+	int ret = 0;
+
+	mutex_lock(&dp_lock);
+	mutex_lock(&rp4_audio_lock);
+	if (!rp4.island_on || !mtk_dp->dp_ready) {
+		ret = -ENOLINK;
+	} else if (on) {
+		mdrv_DPTx_I2S_Audio_SDP_Channel_Setting(mtk_dp, 2, FS_48K,
+							WL_24bit);
+		mdrv_DPTx_I2S_Audio_Ch_Status_Set(mtk_dp, 2, FS_48K, WL_24bit);
+		mhal_DPTx_Audio_PG_EN(mtk_dp, 2, FS_48K, true);
+		mdrv_DPTx_I2S_Audio_Set_MDiv(mtk_dp, RP4_AUDIO_MDIV_2);
+		mdrv_DPTx_I2S_Audio_Enable(mtk_dp, true);
+		rp4_audio.pg = true;
+		rp4_audio.on = true;
+	} else if (rp4_audio.pg) {
+		mdrv_DPTx_I2S_Audio_Enable(mtk_dp, false);
+		mhal_DPTx_Audio_PG_EN(mtk_dp, 2, FS_48K, false);
+		rp4_audio.pg = false;
+		rp4_audio.on = false;
+		mtk_dp_rp4_audio_apply(mtk_dp, "pattern off");
+	}
+	mutex_unlock(&rp4_audio_lock);
+	mutex_unlock(&dp_lock);
+
+	return ret;
+}
+
 static ssize_t rp4_dp_show(struct device *dev, struct device_attribute *attr,
 			   char *buf)
 {
 	struct mtk_dp *mtk_dp = dev_get_drvdata(dev);
-	u32 con = 0, sta = 0;
+	u32 con = 0, sta = 0, areg[5] = { };
+	int len;
 
 	if (rp4.spm) {
 		con = readl(rp4.spm + RP4_SPM_DP_TX_PWR_CON);
 		sta = mtk_dp_rp4_pwr_sta();
 	}
-	return sysfs_emit(buf,
+	/* DPTX audio registers: only once the island is on */
+	mutex_lock(&dp_lock);
+	if (rp4.island_on) {
+		areg[0] = mtk_dp_read(mtk_dp, REG_3030_DP_ENCODER0_P0);
+		areg[1] = mtk_dp_read(mtk_dp, REG_3088_DP_ENCODER0_P0);
+		areg[2] = mtk_dp_read(mtk_dp, REG_30A4_DP_ENCODER0_P0);
+		areg[3] = mtk_dp_read(mtk_dp, REG_30BC_DP_ENCODER0_P0);
+		areg[4] = mtk_dp_read(mtk_dp, REG_3324_DP_ENCODER1_P0);
+	}
+	mutex_unlock(&dp_lock);
+	len = sysfs_emit(buf,
 		"island %s (DP_TX_PWR_CON %#x, PWR_STATUS bit27 %d) irq %s mt6885 %d efuse %s0x%08x\n"
 		"PowerOn %d dp_ready %d disp_status %d state %d training_state %d plugged %d\n"
 		"link_rate 0x%x lanes %d sink_count %d pattern %d resolution %d video_enable %d\n"
@@ -4471,11 +4525,25 @@ static ssize_t rp4_dp_show(struct device *dev, struct device_attribute *attr,
 		rp4.status == connector_status_connected ? "connected" :
 							   "disconnected",
 		rp4.hpd_req[0], rp4.hpd_req[1], rp4.hpd_req[2]);
+	len += sysfs_emit_at(buf, len,
+		"audio: codec %s, stream %d config 0x%x, sending %d, pattern %d, sink caps 0x%x, jack %d\n"
+		"audio regs: 3030 0x%x 3088 0x%x 30a4 0x%x 30bc 0x%x (M div code %u) 3324 0x%x\n",
+		rp4_audio.codec ? "registered" : "none", mtk_dp->audio_enable,
+		mtk_dp->info.audio_config, rp4_audio.on && mtk_dp->dp_ready,
+		rp4_audio.pg && mtk_dp->dp_ready,
+		mtk_dp->info.audio_caps, rp4_audio.plugged,
+		areg[0], areg[1], areg[2], areg[3],
+		(areg[3] & AUDIO_M_CODE_MULT_DIV_SEL_DP_ENCODER0_P0_FLDMASK) >>
+		AUDIO_M_CODE_MULT_DIV_SEL_DP_ENCODER0_P0_FLDMASK_POS,
+		areg[4]);
+	return len;
 }
 
 static ssize_t rp4_dp_store(struct device *dev, struct device_attribute *attr,
 			    const char *buf, size_t count)
 {
+	int ret = 0;
+
 	if (sysfs_streq(buf, "connect"))
 		mtk_dp_SWInterruptSet(HPD_CONNECT);
 	else if (sysfs_streq(buf, "disconnect"))
@@ -4492,8 +4560,12 @@ static ssize_t rp4_dp_store(struct device *dev, struct device_attribute *attr,
 		mtk_dp_intf_rp4_dump(false);
 	else if (sysfs_streq(buf, "larb"))
 		mtk_dp_intf_rp4_dump(true);
+	else if (sysfs_streq(buf, "audiopg") || sysfs_streq(buf, "noaudiopg"))
+		ret = mtk_dp_rp4_audio_pg(dev_get_drvdata(dev), buf[0] == 'a');
 	else
 		return -EINVAL;
+	if (ret)
+		return ret;
 	dev_info(dev, "rp4pro: rp4_dp <- %.*s\n", (int)strcspn(buf, "\n"), buf);
 	return count;
 }
