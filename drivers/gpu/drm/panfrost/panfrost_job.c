@@ -37,12 +37,13 @@
  * IRQ thread. A done job then signals its fence (and wakes the scheduler of
  * the jobs that wait for it) without the thread wakeup in between, which
  * matters when the jobs are a few microseconds long. Can be switched at any
- * time; 0 = upstream behaviour.
+ * time; 0 = upstream behaviour. Default 1 on the handheld's images (RP4-49:
+ * the faster job path measured on image 42, research/rp4-19-job-latency.md).
  */
-static bool panfrost_job_irq_hard;
+static bool panfrost_job_irq_hard = true;
 module_param_named(job_irq_hard, panfrost_job_irq_hard, bool, 0644);
 MODULE_PARM_DESC(job_irq_hard,
-		 "Finish jobs in the hard IRQ handler, not the IRQ thread (rp4pro, default 0)");
+		 "Finish jobs in the hard IRQ handler, not the IRQ thread (rp4pro, default 1)");
 
 /*
  * rp4pro (RP4-19): which workqueue runs the schedulers' run_job/free_job
