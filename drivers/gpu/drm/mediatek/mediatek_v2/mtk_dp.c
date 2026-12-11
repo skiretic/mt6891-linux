@@ -112,6 +112,7 @@ static struct {
 	bool efuse_ok;
 	u32 efuse;
 	int status;		/* last connector status reported to DRM */
+	struct edid *edid_cache;	/* last good EDID while USB-C HPD stays high */
 	unsigned int hpd_req[3];	/* SW HPD requests: connect, disconnect, irq */
 } rp4;
 
@@ -224,13 +225,36 @@ static bool mtk_dp_rp4_island_on(struct device *dev)
 	return true;
 }
 
-/* connected = link trained (or the vendor fake plug / a display-off suspend) */
+static bool rp4_oob_hpd = true;
+module_param_named(oob_hpd, rp4_oob_hpd, bool, 0644);
+MODULE_PARM_DESC(oob_hpd, "rp4pro: take DP HPD from the USB-C alt mode (default 1)");
+static bool rp4_oob_hpd_high;	/* USB-C alt mode HPD, as typec_displayport reports it */
+static DEFINE_MUTEX(rp4_edid_lock);	/* rp4.edid_cache */
+
+static size_t rp4_edid_size(const struct edid *e)
+{
+	return (size_t)(e->extensions + 1) * EDID_LENGTH;
+}
+
+/*
+ * Connector status.  With USB-C HPD (oob_hpd=1): the sink's HPD, nothing
+ * else.  Link training is not part of it: the compositor's modeset powers
+ * the DPTX on (SW HPD connect, retrain) and a disable powers it off (SW HPD
+ * disconnect), so a status that followed dp_ready dropped to "disconnected"
+ * during every modeset's training, the compositor disabled the output, and
+ * the loop never ended (direct USB-C monitor: endless DP-1 flapping).
+ * Without USB-C HPD (oob_hpd=0, manual rp4_dp tests): link trained (or the
+ * vendor fake plug / a display-off suspend), as before.
+ */
 static enum drm_connector_status mtk_dp_rp4_status(struct mtk_dp *mtk_dp)
 {
 	if (fakecablein)
 		return connector_status_connected;
 	if (mtk_dp->info.bPatternGen)
 		return connector_status_disconnected;
+	if (rp4_oob_hpd)
+		return READ_ONCE(rp4_oob_hpd_high) ? connector_status_connected :
+						     connector_status_disconnected;
 	if (mtk_dp->dp_ready)
 		return connector_status_connected;
 	if (mtk_dp->disp_status == DPTX_DISP_SUSPEND)
@@ -238,12 +262,47 @@ static enum drm_connector_status mtk_dp_rp4_status(struct mtk_dp *mtk_dp)
 	return connector_status_disconnected;
 }
 
-/* tell DRM clients (fbdev, the compositor) when the status changes */
+/*
+ * Tell DRM clients (fbdev, the compositor) when the status changes, and once
+ * more when the EDID changes (the modes change).  "Connected" is held back
+ * until an EDID is in, so a compositor's first probe sees the real modes
+ * instead of the 640x480 fallback.
+ *
+ * The EDID is also kept in rp4.edid_cache while USB-C HPD stays high: every
+ * modeset power-cycles the DPTX (SW HPD disconnect/connect), which frees
+ * mtk_dp->edid and reads it again after retraining; a probe in that window
+ * (Hyprland's, right after its own modeset) otherwise got only 640x480 and
+ * kept it.  mtk_dp_conn_get_modes() serves the cache in that window.  A
+ * real unplug (HPD low) drops it.
+ */
 static void mtk_dp_rp4_report(struct mtk_dp *mtk_dp)
 {
 	int st = mtk_dp_rp4_status(mtk_dp);
+	bool new_edid = false;
 
-	if (xchg(&rp4.status, st) == st || !mtk_dp->drm_dev)
+	if (!mtk_dp->drm_dev)
+		return;
+	mutex_lock(&rp4_edid_lock);
+	if (st == connector_status_connected) {
+		struct edid *e = mtk_dp->edid;
+
+		if (!e && !rp4.edid_cache && !fakecablein) {
+			mutex_unlock(&rp4_edid_lock);
+			return;		/* report it with the modes */
+		}
+		if (e && (!rp4.edid_cache ||
+			  rp4_edid_size(e) != rp4_edid_size(rp4.edid_cache) ||
+			  memcmp(e, rp4.edid_cache, rp4_edid_size(e)))) {
+			kfree(rp4.edid_cache);
+			rp4.edid_cache = kmemdup(e, rp4_edid_size(e), GFP_KERNEL);
+			new_edid = true;
+		}
+	} else if (rp4.edid_cache) {
+		kfree(rp4.edid_cache);
+		rp4.edid_cache = NULL;
+	}
+	mutex_unlock(&rp4_edid_lock);
+	if (xchg(&rp4.status, st) == st && !new_edid)
 		return;
 	DPTXMSG("rp4pro: connector %s (dp_ready %d, PowerOn %d, disp_status %d, link 0x%x x%d): DRM hotplug event\n",
 		st == connector_status_connected ? "connected" : "disconnected",
@@ -3534,13 +3593,8 @@ static void mtk_dp_conn_destroy(struct drm_connector *conn)
 #define RP4_OOB_DISCONNECT	BIT(1)
 #define RP4_OOB_IRQ		BIT(2)
 
-static bool rp4_oob_hpd = true;
-module_param_named(oob_hpd, rp4_oob_hpd, bool, 0644);
-MODULE_PARM_DESC(oob_hpd, "rp4pro: take DP HPD from the USB-C alt mode (default 1)");
-
 static DEFINE_SPINLOCK(rp4_oob_lock);
 static unsigned long rp4_oob_pending;
-static bool rp4_oob_hpd_high;
 
 static void mtk_dp_rp4_oob_work(struct work_struct *work)
 {
@@ -3598,6 +3652,9 @@ static void mtk_dp_oob_hotplug_event(struct drm_connector *conn,
 	}
 	spin_unlock_irqrestore(&rp4_oob_lock, flags);
 	DPTXMSG("rp4pro: USB-C HPD %s\n", what);
+	/* an unplug reaches DRM clients now, not after the DPTX work ran */
+	if (!high && g_mtk_dp)
+		mtk_dp_rp4_report(g_mtk_dp);
 	if (kick)
 		mod_delayed_work(system_wq, &rp4_oob_dwork, delay);
 }
@@ -3658,6 +3715,21 @@ static int mtk_dp_conn_get_modes(struct drm_connector *conn)
 
 		if (ret)
 			return ret;
+	} else if (rp4_oob_hpd && READ_ONCE(rp4_oob_hpd_high)) {
+		/* rp4pro: retraining after a modeset: the sink's last EDID */
+		mutex_lock(&rp4_edid_lock);
+		ret = 0;
+		if (rp4.edid_cache) {
+			drm_connector_update_edid_property(&mtk_dp->conn,
+							   rp4.edid_cache);
+			ret = drm_add_edid_modes(&mtk_dp->conn, rp4.edid_cache);
+		}
+		mutex_unlock(&rp4_edid_lock);
+		if (ret) {
+			DPTXMSG("rp4pro: %s: retraining, cached EDID, modes = %d\n",
+				__func__, ret);
+			return ret;
+		}
 	} else {
 		drm_connector_update_edid_property(&mtk_dp->conn, NULL);
 		DPTXMSG("%s NULL EDID\n", __func__);
@@ -4168,6 +4240,22 @@ void mtk_dp_poweroff(void)
 	}
 
 	g_mtk_dp->disp_status = DPTX_DISP_SUSPEND;
+	/*
+	 * rp4pro: with USB-C HPD and the sink still plugged in, a CRTC disable
+	 * (a compositor modeset = disable + enable) keeps the link and only
+	 * mutes the video; dp_intf unmutes it with the new timing on its 3rd
+	 * vsync after the enable.  The vendor SW HPD disconnect here raced the
+	 * enable: the power-off ran in the DPTX work after mtk_dp_poweron() had
+	 * already returned "has been powered on", leaving an active CRTC on a
+	 * powered-off DPTX (no picture, Hyprland at 1080p on a 1440p monitor).
+	 * A real unplug arrives as USB-C HPD low.
+	 */
+	if (rp4_oob_hpd && READ_ONCE(rp4_oob_hpd_high) && g_mtk_dp->bPowerOn) {
+		mutex_unlock(&dp_lock);
+		DPTXMSG("rp4pro: output off, sink still plugged in: link kept, video muted\n");
+		mtk_dp_video_trigger(video_mute << 16);
+		return;
+	}
 	mtk_dp_HPDInterruptSet(HPD_DISCONNECT);
 	mutex_unlock(&dp_lock);
 }

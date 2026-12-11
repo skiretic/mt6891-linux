@@ -162,13 +162,13 @@ static const struct mtk_dp_intf_resolution_cfg mt6895_resolution_cfg[SINK_MAX] =
 					.clksrc = 0,
 					.con1 = 0
 				},
-	[SINK_2560_1440] = {
-					.clksrc = 0,
-					.con1 = 0
+	[SINK_2560_1440] = {	/* rp4pro: from mt6983, 241.5 MHz pixel (was 0/0: no clock) */
+					.clksrc = TVDPLL_D8,
+					.con1 = 0x821293B1
 				},
-	[SINK_2560_1600] = {
-					.clksrc = 0,
-					.con1 = 0
+	[SINK_2560_1600] = {	/* rp4pro: from mt6983, 268.5 MHz pixel (was 0/0: no clock) */
+					.clksrc = TVDPLL_D8,
+					.con1 = 0x8214A762
 				},
 	[SINK_3840_2160_30] = {
 					.clksrc = TVDPLL_D8,
