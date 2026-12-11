@@ -331,7 +331,16 @@ static int mtk_plane_atomic_check(struct drm_plane *plane,
 		}
 	}
 
-	if (mtk_drm_helper_get_opt(private->helper_opt, MTK_DRM_OPT_RPO))
+	/*
+	 * rp4pro: RPO scales through the resizer on the main path (CRTC 0)
+	 * only.  The external DP path (OVL -> RDMA4 -> DP_INTF) has no
+	 * resizer, so a scaled plane there was accepted and then scanned out
+	 * 1:1 (gamescope's 1334x750 ES-DE buffer in the top-left 70% of a
+	 * 1080p monitor).  Refuse scaling on other CRTCs so compositors
+	 * fall back to GPU scaling.
+	 */
+	if (mtk_drm_helper_get_opt(private->helper_opt, MTK_DRM_OPT_RPO) &&
+	    drm_crtc_index(state->crtc) == 0)
 		return drm_atomic_helper_check_plane_state(
 			state, crtc_state, MTK_DRM_PLANE_SCALING_MIN,
 			MTK_DRM_PLANE_SCALING_MAX, true, true);

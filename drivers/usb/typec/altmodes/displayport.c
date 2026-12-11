@@ -47,6 +47,18 @@ enum {
 					 BIT(DP_PIN_ASSIGN_D) | \
 					 BIT(DP_PIN_ASSIGN_F))
 
+/*
+ * rp4pro: a port whose USB controller is USB 2.0 only gains nothing from a
+ * multi-function pin assignment (D/B/F: two lanes DP, two lanes USB 3) and
+ * loses half the DP lanes.  With this set, a partner's "multi-function
+ * preferred" is ignored and a DP-only assignment (C first) is chosen when
+ * the partner offers one; USB 2.0 (D+/D-) keeps working beside it.
+ */
+static bool prefer_dp_only;
+module_param(prefer_dp_only, bool, 0644);
+MODULE_PARM_DESC(prefer_dp_only,
+		 "Ignore the partner's multi-function preference (USB 2.0-only ports)");
+
 enum dp_state {
 	DP_STATE_IDLE,
 	DP_STATE_ENTER,
@@ -136,7 +148,8 @@ static int dp_altmode_configure(struct dp_altmode *dp, u8 con)
 	/* Determining the initial pin assignment. */
 	if (!DP_CONF_GET_PIN_ASSIGN(dp->data.conf)) {
 		/* Is USB together with DP preferred */
-		if (dp->data.status & DP_STATUS_PREFER_MULTI_FUNC &&
+		if (!(prefer_dp_only && pin_assign & DP_PIN_ASSIGN_DP_ONLY_MASK) &&
+		    dp->data.status & DP_STATUS_PREFER_MULTI_FUNC &&
 		    pin_assign & DP_PIN_ASSIGN_MULTI_FUNC_MASK)
 			pin_assign &= DP_PIN_ASSIGN_MULTI_FUNC_MASK;
 		else if (pin_assign & DP_PIN_ASSIGN_DP_ONLY_MASK) {
