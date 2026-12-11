@@ -51,6 +51,25 @@ config SCSI_UFS_RP4PRO_BOOTA_WINDOW
 	  on that LU pass; every other LBA (lk_a ends at 173311,
 	  vendor_boot_a starts at 189696), LU, opcode and query or
 	  descriptor write stays refused.
+	  With SCSI_UFS_RP4PRO_USERDATA_WINDOW as well, boot_a becomes the
+	  second of two windows (wp2_first_lba/wp2_last_lba).
+	  If unsure, say N.
+
+config SCSI_UFS_RP4PRO_USERDATA_WINDOW
+	bool "Retroid Pocket 4 Pro: compiled-in write window on userdata"
+	depends on SCSI_UFS_RP4PRO_RO_LOCK
+	help
+	  ROCKNIX installed on the internal UFS (not for upstream).  The RO
+	  lock sets the write window to the GPT partition userdata on the
+	  user-data LU: LUN 2, 4096-byte LBAs 1927168..31231991 (super ends
+	  at 1927167, mrdump starts at 31231992).  With
+	  SCSI_UFS_RP4PRO_BOOTA_WINDOW too there are two windows on LUN 2,
+	  userdata (wp_first_lba..wp_last_lba) and boot_a
+	  (wp2_first_lba..wp2_last_lba); a WRITE(10)/WRITE(16) must lie
+	  wholly inside one of them, so one that crosses a window edge is
+	  refused.  Command line and modprobe options cannot change them.
+	  Every other LBA, LU, opcode (UNMAP, WRITE SAME, ...) and query or
+	  descriptor write stays refused.
 	  If unsure, say N.
 
 config SCSI_UFS_RP4PRO_SLEEP

@@ -194,9 +194,32 @@ static unsigned long long wp_last_lba;
 module_param(wp_last_lba, ullong, 0444);
 MODULE_PARM_DESC(wp_last_lba, "Last writable logical block of wp_lun (inclusive); 0 = no window");
 
+/*
+ * A second window on the same LU (rp4pro: boot_a next to userdata).  A write
+ * must lie wholly inside one window; one that spans a window edge, or the
+ * gap between the two, is refused.
+ */
+static unsigned long long wp2_first_lba;
+module_param(wp2_first_lba, ullong, 0444);
+MODULE_PARM_DESC(wp2_first_lba, "First writable logical block of the second window on wp_lun");
+
+static unsigned long long wp2_last_lba;
+module_param(wp2_last_lba, ullong, 0444);
+MODULE_PARM_DESC(wp2_last_lba, "Last writable logical block of the second window on wp_lun (inclusive); 0 = no second window");
+
 static bool conservative_pm = true;
 module_param(conservative_pm, bool, 0444);
 MODULE_PARM_DESC(conservative_pm, "No clock gating/scaling, runtime autosuspend, auto-hibern8, WriteBooster or crypto (default: 1)");
+
+/* [lba, lba + nr_blocks - 1] lies wholly inside [first, last] */
+static bool ufshcd_wp_in_range(u64 first, u64 last, u64 lba, u32 nr_blocks)
+{
+	if (!nr_blocks || !last || last < first)
+		return false;
+	if (lba < first || lba > last)
+		return false;
+	return nr_blocks - 1 <= last - lba;
+}
 
 static bool ufshcd_wp_lba_ok(struct ufs_hba *hba, struct scsi_cmnd *cmd,
 			     u64 lba, u32 nr_blocks)
@@ -207,19 +230,17 @@ static bool ufshcd_wp_lba_ok(struct ufs_hba *hba, struct scsi_cmnd *cmd,
 		return false;
 	if (!(hba->wp_lu_ok & BIT(lun)))
 		return false;
-	if (!nr_blocks || wp_last_lba < wp_first_lba || !wp_last_lba)
-		return false;
-	if (lba < wp_first_lba || lba > wp_last_lba)
-		return false;
-	return nr_blocks - 1 <= wp_last_lba - lba;
+	return ufshcd_wp_in_range(wp_first_lba, wp_last_lba, lba, nr_blocks) ||
+	       ufshcd_wp_in_range(wp2_first_lba, wp2_last_lba, lba, nr_blocks);
 }
 
 /* The one LU that has a data write window (stage 2); none by default. */
 static bool ufshcd_wp_lun_writable(struct ufs_hba *hba, u64 lun)
 {
 	return wp_lun >= 0 && lun == (u64)wp_lun && lun < 32 &&
-	       (hba->wp_lu_ok & BIT(lun)) && wp_last_lba &&
-	       wp_last_lba >= wp_first_lba;
+	       (hba->wp_lu_ok & BIT(lun)) &&
+	       ((wp_last_lba && wp_last_lba >= wp_first_lba) ||
+		(wp2_last_lba && wp2_last_lba >= wp2_first_lba));
 }
 
 /*
@@ -11567,10 +11588,10 @@ int ufshcd_init(struct ufs_hba *hba, void __iomem *mmio_base, unsigned int irq)
 			 hba->spm_lvl, hba->rpm_lvl);
 	}
 	dev_info(hba->dev,
-		 "write guard %s%s (lun %d lba %llu..%llu), conservative pm %s, caps 0x%x\n",
+		 "write guard %s%s (lun %d lba %llu..%llu, %llu..%llu), conservative pm %s, caps 0x%x\n",
 		 wp_guard ? "on" : "OFF",
 		 IS_ENABLED(CONFIG_SCSI_UFS_RP4PRO_RO_LOCK) ? " LOCKED" : "",
-		 wp_lun, wp_first_lba, wp_last_lba,
+		 wp_lun, wp_first_lba, wp_last_lba, wp2_first_lba, wp2_last_lba,
 		 conservative_pm ? "on" : "off", hba->caps);
 
 	/* Read capabilities registers */
@@ -11965,33 +11986,50 @@ static int __init ufshcd_core_init(void)
 
 	if (IS_ENABLED(CONFIG_SCSI_UFS_RP4PRO_RO_LOCK)) {
 		if (!wp_guard || !conservative_pm || wp_lun != -1 ||
-		    wp_first_lba || wp_last_lba)
-			pr_warn("ufshcd_core: rp4pro ro lock: ignoring wp_guard=%d conservative_pm=%d wp_lun=%d lba %llu..%llu\n",
+		    wp_first_lba || wp_last_lba || wp2_first_lba || wp2_last_lba)
+			pr_warn("ufshcd_core: rp4pro ro lock: ignoring wp_guard=%d conservative_pm=%d wp_lun=%d lba %llu..%llu, %llu..%llu\n",
 				wp_guard, conservative_pm, wp_lun,
-				wp_first_lba, wp_last_lba);
+				wp_first_lba, wp_last_lba,
+				wp2_first_lba, wp2_last_lba);
 		wp_guard = true;
 		conservative_pm = true;
-		if (IS_ENABLED(CONFIG_SCSI_UFS_RP4PRO_BOOTA_WINDOW)) {
-			/*
-			 * ROCKNIX kernel updates: exactly one window, fixed at
-			 * build time = GPT partition boot_a on the user-data
-			 * LU: LUN 2, 4096-byte LBAs 173312..189695 (16384
-			 * blocks, 64 MiB).  Sources: GPT dump fw167/gpt.bin
-			 * entry 30 (lk_a 172800..173311 below it,
-			 * vendor_boot_a 189696.. above it), the mtkclient
-			 * dump/flash logs (sector 173312, count 16384) and the
-			 * mainline read (sdc30 start 1386496 size 131072, in
-			 * 512-byte units).
-			 */
+		wp_lun = -1;
+		wp_first_lba = 0;
+		wp_last_lba = 0;
+		wp2_first_lba = 0;
+		wp2_last_lba = 0;
+		/*
+		 * Fixed windows on the user-data LU (LUN 2, 4096-byte LBAs),
+		 * from the GPT dump fw167/gpt.bin, the mtkclient logs and the
+		 * mainline read (512-byte units: sdc30 start 1386496 size
+		 * 131072, sdc58 start 15417344 size 234438592):
+		 *  boot_a   (entry 30) 173312..189695: lk_a ends at 173311,
+		 *           vendor_boot_a starts at 189696.
+		 *  userdata (entry 58) 1927168..31231991: super ends at
+		 *           1927167, mrdump starts at 31231992.
+		 */
+		if (IS_ENABLED(CONFIG_SCSI_UFS_RP4PRO_USERDATA_WINDOW)) {
+			wp_lun = 2;
+			wp_first_lba = 1927168;
+			wp_last_lba = 31231991;
+			if (IS_ENABLED(CONFIG_SCSI_UFS_RP4PRO_BOOTA_WINDOW)) {
+				wp2_first_lba = 173312;
+				wp2_last_lba = 189695;
+				pr_info("ufshcd_core: rp4pro ro lock: write guard locked on, TWO write windows: LUN %d LBA %llu..%llu (userdata) and LBA %llu..%llu (boot_a), a write must lie wholly inside one, all else refused\n",
+					wp_lun, wp_first_lba, wp_last_lba,
+					wp2_first_lba, wp2_last_lba);
+			} else {
+				pr_info("ufshcd_core: rp4pro ro lock: write guard locked on, ONE write window: LUN %d LBA %llu..%llu (userdata), all else refused\n",
+					wp_lun, wp_first_lba, wp_last_lba);
+			}
+		} else if (IS_ENABLED(CONFIG_SCSI_UFS_RP4PRO_BOOTA_WINDOW)) {
+			/* ROCKNIX kernel updates only: boot_a, nothing else */
 			wp_lun = 2;
 			wp_first_lba = 173312;
 			wp_last_lba = 189695;
 			pr_info("ufshcd_core: rp4pro ro lock: write guard locked on, ONE write window: LUN %d LBA %llu..%llu (boot_a), all else refused\n",
 				wp_lun, wp_first_lba, wp_last_lba);
 		} else {
-			wp_lun = -1;
-			wp_first_lba = 0;
-			wp_last_lba = 0;
 			pr_info("ufshcd_core: rp4pro ro lock: write guard locked on, no write window\n");
 		}
 	}
