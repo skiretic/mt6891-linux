@@ -37,6 +37,8 @@
 #include <drm/drm_probe_helper.h>
 #include <drm/drm_modes.h>
 
+#include <sound/hdmi-codec.h>
+
 #include "mtk_dp.h"
 #include "mtk_dp_hal.h"
 #include "mtk_drm_drv.h"
@@ -77,6 +79,8 @@ static bool aux_swap;
  *   the root-only sysfs file rp4_dp on the dp_tx device.
  * - DRM: the connector reports connected once the link is trained
  *   (dp_ready), and a hotplug event is sent whenever that changes.
+ * - Audio (RP4-51): an "hdmi-audio-codec" child device gives ALSA the DPTX
+ *   as a codec; see mtk_dp_rp4_audio_apply().
  */
 static bool rp4_dp_debug;
 module_param_named(dp_debug, rp4_dp_debug, bool, 0644);
@@ -237,6 +241,94 @@ static size_t rp4_edid_size(const struct edid *e)
 }
 
 /*
+ * rp4pro: DisplayPort audio (RP4-51).
+ *
+ * The samples come from the AFE inside the SoC (HDMI memif -> TDM ->
+ * AFE_DPTX_CON, sound/soc/mediatek/mt8192/mt8192-dai-tdm.c "TDM_DPTX"); this
+ * side packs them into secondary data packets.  Stock drives it from the
+ * Android audio HAL through DRM ioctls (MTK_HDMI_AUDIO_CONFIG / _ENABLE);
+ * here ALSA does it through a generic hdmi-codec child device:
+ *
+ *   hw_params     stores the stream format as the vendor capability word
+ *                 (mtk_dp->info.audio_config), no register access;
+ *   mute_stream   unmute = "the AFE clocks run, a stream is about to start"
+ *                 -> audio_enable = true, mute/shutdown -> false;
+ *   get_eld       the connector's ELD while the connector is connected;
+ *   plugged cb    "DP Jack": connector connected (USB-C HPD + EDID, as
+ *                 mtk_dp_rp4_report() tells DRM) and the sink's EDID has
+ *                 LPCM audio.
+ *
+ * mtk_dp_rp4_audio_apply() turns audio_enable into register writes.  The
+ * DPTX sends audio only while all of this holds: the DP_TX island is on, the
+ * link is trained (dp_ready), the display output is on (video_enable: a CRTC
+ * disable with the sink still plugged in keeps the link but mutes video, and
+ * audio with it), and the sink has audio.  Whenever that changes the DPTX
+ * state machine (PREPARE) or the video mute path calls it again, so a
+ * stream opened before the monitor is ready, or kept open across a modeset
+ * or a replug, starts sounding by itself.  ALSA callbacks may arrive at any
+ * time, also with nothing plugged in or before the island was ever powered:
+ * they never fail for that and never touch a register then.
+ *
+ * Locks: ALSA callbacks take dp_lock (rp4.island_on is set under it, by the
+ * SW HPD connect; it is never cleared) and then rp4_audio_lock; the DPTX
+ * work and the video trigger thread take rp4_audio_lock only.  The plugged
+ * callback has its own lock and is called with neither of the two held.
+ */
+static DEFINE_MUTEX(rp4_audio_lock);	/* audio_enable/audio_config -> DPTX */
+static DEFINE_MUTEX(rp4_plug_lock);	/* rp4_audio plugged callback */
+static struct {
+	struct platform_device *codec;
+	hdmi_codec_plugged_cb plugged_cb;
+	struct device *codec_dev;
+	bool plugged;
+	bool on;		/* audio packets enabled in the DPTX */
+} rp4_audio;
+
+static void mtk_dp_rp4_audio_apply(struct mtk_dp *mtk_dp, const char *why)
+{
+	bool on;
+
+	lockdep_assert_held(&rp4_audio_lock);
+	/* no DPTX register access before the island is on / the link is up */
+	if (!rp4.island_on || !mtk_dp->dp_ready) {
+		rp4_audio.on = false;
+		return;
+	}
+	on = mtk_dp->audio_enable && mtk_dp->video_enable &&
+	     mtk_dp->info.audio_caps;
+	if (on || rp4_audio.on || mtk_dp->audio_enable)
+		DPTXMSG("rp4pro: audio %s (%s): stream %d, config 0x%x, output %d, sink caps 0x%x\n",
+			on ? "on" : "off", why, mtk_dp->audio_enable,
+			mtk_dp->info.audio_config, mtk_dp->video_enable,
+			mtk_dp->info.audio_caps);
+	if (on) {
+		mdrv_DPTx_I2S_Audio_Config(mtk_dp);
+		mdrv_DPTx_I2S_Audio_Enable(mtk_dp, true);
+	} else if (rp4_audio.on) {
+		mdrv_DPTx_I2S_Audio_Enable(mtk_dp, false);
+	}
+	rp4_audio.on = on;
+}
+
+/* "DP Jack": status is the connector status just reported to DRM */
+static void mtk_dp_rp4_audio_jack(struct mtk_dp *mtk_dp, int status)
+{
+	bool plugged = status == connector_status_connected &&
+		       mtk_dp->info.audio_caps;
+
+	mutex_lock(&rp4_plug_lock);
+	if (plugged != rp4_audio.plugged)
+		DPTXMSG("rp4pro: audio jack %s (sink caps 0x%x)\n",
+			plugged ? "plugged" : "unplugged",
+			mtk_dp->info.audio_caps);
+	rp4_audio.plugged = plugged;
+	/* called every time: the codec reads the ELD again on "plugged" */
+	if (rp4_audio.plugged_cb)
+		rp4_audio.plugged_cb(rp4_audio.codec_dev, plugged);
+	mutex_unlock(&rp4_plug_lock);
+}
+
+/*
  * Connector status.  With USB-C HPD (oob_hpd=1): the sink's HPD, nothing
  * else.  Link training is not part of it: the compositor's modeset powers
  * the DPTX on (SW HPD connect, retrain) and a disable powers it off (SW HPD
@@ -310,6 +402,7 @@ static void mtk_dp_rp4_report(struct mtk_dp *mtk_dp)
 		mtk_dp->training_info.ubLinkRate,
 		mtk_dp->training_info.ubLinkLaneCount);
 	drm_kms_helper_hotplug_event(mtk_dp->drm_dev);
+	mtk_dp_rp4_audio_jack(mtk_dp, st);
 }
 
 static const struct drm_display_mode dptx_est_modes[] = {
@@ -2631,10 +2724,15 @@ int mdrv_DPTx_Handle(struct mtk_dp *mtk_dp)
 			mdrv_DPTx_Video_Enable(mtk_dp, true);
 		}
 
-		if (mtk_dp->audio_enable && (mtk_dp->info.audio_caps != 0)) {
-			mdrv_DPTx_I2S_Audio_Config(mtk_dp);
-			mdrv_DPTx_I2S_Audio_Enable(mtk_dp, true);
-		}
+		/*
+		 * rp4pro: audio follows the stream ALSA has open, and only
+		 * while the display output is on (was: audio_enable and
+		 * audio_caps alone).  Every link change above muted it.
+		 */
+		mutex_lock(&rp4_audio_lock);
+		rp4_audio.on = false;
+		mtk_dp_rp4_audio_apply(mtk_dp, "link ready");
+		mutex_unlock(&rp4_audio_lock);
 		mtk_dp->state = DPTXSTATE_NORMAL;
 		break;
 
@@ -3355,6 +3453,10 @@ static int mtk_dp_control_kthread(void *data)
 				continue;
 
 			mdrv_DPTx_Video_Enable(mtk_dp, false);
+			/* rp4pro: no audio into a sink that shows nothing */
+			mutex_lock(&rp4_audio_lock);
+			mtk_dp_rp4_audio_apply(mtk_dp, "output off");
+			mutex_unlock(&rp4_audio_lock);
 		}
 	}
 
@@ -3725,6 +3827,8 @@ static int mtk_dp_conn_get_modes(struct drm_connector *conn)
 		ret = drm_add_edid_modes(&mtk_dp->conn, mtk_dp->edid);
 		//drm_edid_to_eld(&mtk_dp->conn, mtk_dp->edid);
 		DPTXMSG("%s modes = %d\n", __func__, ret);
+		/* rp4pro: conn.eld was just rebuilt; let the codec read it */
+		mtk_dp_rp4_audio_jack(mtk_dp, READ_ONCE(rp4.status));
 
 		if (ret)
 			return ret;
@@ -4169,6 +4273,161 @@ void mtk_dp_SWInterruptSet(int bstatus)
 }
 EXPORT_SYMBOL_GPL(mtk_dp_SWInterruptSet);
 
+/* rp4pro: hdmi-codec callbacks, see mtk_dp_rp4_audio_apply() */
+static int mtk_dp_rp4_audio_hw_params(struct device *dev, void *data,
+				      struct hdmi_codec_daifmt *daifmt,
+				      struct hdmi_codec_params *params)
+{
+	struct mtk_dp *mtk_dp = data;
+	unsigned int ch, fs, len;
+
+	switch (params->channels) {
+	case 2:
+		ch = DP_CHANNEL_2;
+		break;
+	case 8:
+		ch = DP_CHANNEL_8;
+		break;
+	default:
+		return -EINVAL;
+	}
+
+	switch (params->sample_rate) {
+	case 32000:
+		fs = DP_SAMPLERATE_32;
+		break;
+	case 44100:
+		fs = DP_SAMPLERATE_44;
+		break;
+	case 48000:
+		fs = DP_SAMPLERATE_48;
+		break;
+	case 96000:
+		fs = DP_SAMPLERATE_96;
+		break;
+	case 192000:
+		fs = DP_SAMPLERATE_192;
+		break;
+	default:
+		return -EINVAL;
+	}
+
+	switch (params->sample_width) {
+	case 16:
+		len = DP_BITWIDTH_16;
+		break;
+	case 20:
+		len = DP_BITWIDTH_20;
+		break;
+	default:	/* 24, and 32 with 24 significant bits */
+		len = DP_BITWIDTH_24;
+		break;
+	}
+
+	mutex_lock(&rp4_audio_lock);
+	mtk_dp->info.audio_config = ch << DP_CAPABILITY_CHANNEL_SFT |
+				    fs << DP_CAPABILITY_SAMPLERATE_SFT |
+				    len << DP_CAPABILITY_BITWIDTH_SFT;
+	mutex_unlock(&rp4_audio_lock);
+
+	return 0;
+}
+
+static void mtk_dp_rp4_audio_stream(struct mtk_dp *mtk_dp, bool on,
+				    const char *why)
+{
+	mutex_lock(&dp_lock);
+	mutex_lock(&rp4_audio_lock);
+	mtk_dp->audio_enable = on;
+	mtk_dp_rp4_audio_apply(mtk_dp, why);
+	mutex_unlock(&rp4_audio_lock);
+	mutex_unlock(&dp_lock);
+}
+
+/*
+ * ALSA unmutes in prepare, after the back end's clocks (DAPM supplies) are
+ * on and before the AFE is triggered: the stock order (AFE clocks, DPTX
+ * config, DPTX unmute, AFE trigger).
+ */
+static int mtk_dp_rp4_audio_mute(struct device *dev, void *data,
+				 bool mute, int direction)
+{
+	mtk_dp_rp4_audio_stream(data, !mute, mute ? "stream mute" :
+						    "stream unmute");
+	return 0;
+}
+
+static void mtk_dp_rp4_audio_shutdown(struct device *dev, void *data)
+{
+	mtk_dp_rp4_audio_stream(data, false, "stream closed");
+}
+
+static int mtk_dp_rp4_audio_get_eld(struct device *dev, void *data,
+				    uint8_t *buf, size_t len)
+{
+	struct mtk_dp *mtk_dp = data;
+
+	memset(buf, 0, len);
+	/* "connected" is only ever reported after the connector exists */
+	if (READ_ONCE(rp4.status) == connector_status_connected) {
+		mutex_lock(&mtk_dp->conn.eld_mutex);
+		memcpy(buf, mtk_dp->conn.eld,
+		       min(len, sizeof(mtk_dp->conn.eld)));
+		mutex_unlock(&mtk_dp->conn.eld_mutex);
+	}
+
+	return 0;
+}
+
+static int mtk_dp_rp4_audio_hook_plugged_cb(struct device *dev, void *data,
+					    hdmi_codec_plugged_cb fn,
+					    struct device *codec_dev)
+{
+	mutex_lock(&rp4_plug_lock);
+	rp4_audio.plugged_cb = fn;
+	rp4_audio.codec_dev = codec_dev;
+	if (fn)
+		fn(codec_dev, rp4_audio.plugged);
+	mutex_unlock(&rp4_plug_lock);
+
+	return 0;
+}
+
+static const struct hdmi_codec_ops mtk_dp_rp4_audio_codec_ops = {
+	.hw_params = mtk_dp_rp4_audio_hw_params,
+	.audio_shutdown = mtk_dp_rp4_audio_shutdown,
+	.mute_stream = mtk_dp_rp4_audio_mute,
+	.get_eld = mtk_dp_rp4_audio_get_eld,
+	.hook_plugged_cb = mtk_dp_rp4_audio_hook_plugged_cb,
+};
+
+/*
+ * A failure here costs DisplayPort audio only: the sound card registers
+ * without its DP PCM when this codec is missing (mt6893-rp4pro.c).
+ */
+static void mtk_dp_rp4_audio_register(struct mtk_dp *mtk_dp)
+{
+	struct hdmi_codec_pdata codec_data = {
+		.ops = &mtk_dp_rp4_audio_codec_ops,
+		.i2s = 1,
+		.no_i2s_capture = 1,
+		.max_i2s_channels = 2,
+		.no_capture_mute = 1,
+		.data = mtk_dp,
+	};
+	struct platform_device *pdev;
+
+	pdev = platform_device_register_data(mtk_dp->dev, HDMI_CODEC_DRV_NAME,
+					     PLATFORM_DEVID_AUTO, &codec_data,
+					     sizeof(codec_data));
+	if (IS_ERR(pdev)) {
+		dev_warn(mtk_dp->dev, "rp4pro: no audio codec device (%ld): no DP audio\n",
+			 PTR_ERR(pdev));
+		return;
+	}
+	rp4_audio.codec = pdev;
+}
+
 /*
  * rp4pro: root-only test file /sys/devices/platform/14800000.dp_tx/rp4_dp.
  * Read: island, power, link and HPD state.  Write (image 34dp test plan):
@@ -4487,6 +4746,7 @@ static int mtk_drm_dp_probe_real(struct platform_device *pdev)
 		dev_warn(dev, "rp4pro: rp4_dp sysfs file: %d\n", ret);
 	dev_info(dev, "rp4pro: DPTX ready: irq %d (off until the DP_TX island is on), mt6885 HAL %d, SW HPD only\n",
 		 irq_num, rp4.mt6885);
+	mtk_dp_rp4_audio_register(mtk_dp);
 	return component_add(&pdev->dev, &mtk_dp_component_ops);
 }
 
@@ -4516,6 +4776,8 @@ static void mtk_drm_dp_remove(struct platform_device *pdev)
 
 	if (!mtk_dp)
 		return;
+	platform_device_unregister(rp4_audio.codec);
+	rp4_audio.codec = NULL;
 	if (mtk_dp->dptx_wq)
 		destroy_workqueue(mtk_dp->dptx_wq);
 
