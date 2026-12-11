@@ -76,6 +76,7 @@
 #include "../mml/mtk-mml.h"
 #include "../mml/mtk-mml-drm-adaptor.h"
 #include "../mml/mtk-mml-driver.h"
+#include <linux/pm_qos.h>
 
 static struct mtk_drm_property mtk_crtc_property[CRTC_PROP_MAX] = {
 	{DRM_MODE_PROP_ATOMIC, "OVERLAP_LAYER_NUM", 0, UINT_MAX, 0},
@@ -765,6 +766,41 @@ static int mtk_crtc_enable_vblank_thread(void *data)
 	return 0;
 }
 
+/*
+ * rp4pro: in DSI video mode the vblank interrupt is FRAME_DONE, a pulse that
+ * the hardware drops again within ~240 us, on a level-triggered line.  When
+ * the CPUs are in a deep idle state (mcusysoff: 1.5 ms exit latency) the pulse
+ * is gone before the GIC is back and that vblank is lost: vblank events and
+ * page flips then arrive at a random ~30-40 Hz instead of 60 Hz.  While vblank
+ * interrupts are enabled, keep the CPU wakeup latency below the pulse width.
+ * DRM disables vblank shortly after the last flip, so an idle screen still
+ * reaches the deep states.  enable/disable_vblank run under a spinlock, hence
+ * the work item.
+ */
+#define MTK_VBLANK_CPU_LATENCY_US 100
+static struct pm_qos_request mtk_vblank_qos;
+static atomic_t mtk_vblank_qos_want;
+
+static void mtk_vblank_qos_work_fn(struct work_struct *work)
+{
+	s32 val = atomic_read(&mtk_vblank_qos_want) ?
+		  MTK_VBLANK_CPU_LATENCY_US : PM_QOS_DEFAULT_VALUE;
+
+	if (!cpu_latency_qos_request_active(&mtk_vblank_qos))
+		cpu_latency_qos_add_request(&mtk_vblank_qos, val);
+	else
+		cpu_latency_qos_update_request(&mtk_vblank_qos, val);
+}
+static DECLARE_WORK(mtk_vblank_qos_work, mtk_vblank_qos_work_fn);
+
+static void mtk_vblank_qos_set(struct drm_crtc *crtc, bool on)
+{
+	if (drm_crtc_index(crtc) != 0)
+		return;
+	atomic_set(&mtk_vblank_qos_want, on);
+	schedule_work(&mtk_vblank_qos_work);
+}
+
 int mtk_drm_crtc_enable_vblank(struct drm_crtc *crtc)
 {
 	struct drm_device *drm = crtc->dev;
@@ -774,6 +810,7 @@ int mtk_drm_crtc_enable_vblank(struct drm_crtc *crtc)
 	struct mtk_ddp_comp *comp = mtk_crtc_get_comp(&mtk_crtc->base, 0, 0);
 
 	mtk_crtc->vblank_en = 1;
+	mtk_vblank_qos_set(crtc, true);
 
 	if (!mtk_crtc->enabled) {
 		CRTC_MMP_MARK(pipe, enable_vblank, 0xFFFFFFFF,
@@ -1227,6 +1264,7 @@ void mtk_drm_crtc_disable_vblank(struct drm_crtc *crtc)
 	DDPINFO("%s\n", __func__);
 
 	mtk_crtc->vblank_en = 0;
+	mtk_vblank_qos_set(crtc, false);
 
 	CRTC_MMP_MARK(pipe, disable_vblank, (unsigned long)comp,
 			(unsigned long)&mtk_crtc->base);
