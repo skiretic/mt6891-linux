@@ -11,6 +11,7 @@
 #include <linux/io.h>
 #include <linux/module.h>
 #include <linux/of.h>
+#include <linux/pinctrl/consumer.h>
 #include <linux/platform_device.h>
 #include <linux/pwm.h>
 #include <linux/slab.h>
@@ -47,6 +48,9 @@ struct mtk_disp_pwm {
 	struct clk *clk_mm;
 	void __iomem *base;
 	bool enabled;
+	/* optional: pin parked as a low GPIO while the output is off (duty 0) */
+	struct pinctrl *pinctrl;
+	struct pinctrl_state *pins_on, *pins_off;
 };
 
 static inline struct mtk_disp_pwm *to_mtk_disp_pwm(struct pwm_chip *chip)
@@ -76,6 +80,16 @@ static int mtk_disp_pwm_apply(struct pwm_chip *chip, struct pwm_device *pwm,
 
 	if (state->polarity != PWM_POLARITY_NORMAL)
 		return -EINVAL;
+
+	/*
+	 * Some boards' DISP_PWM pad floats high (backlight at full) while the
+	 * display pipe is off, whatever the duty; drive it low instead while
+	 * the output should be off.
+	 */
+	if (mdp->pins_off)
+		pinctrl_select_state(mdp->pinctrl,
+				     state->enabled && state->duty_cycle ?
+				     mdp->pins_on : mdp->pins_off);
 
 	if (!state->enabled && mdp->enabled) {
 		mtk_disp_pwm_update_bits(mdp, DISP_PWM_EN,
@@ -265,6 +279,18 @@ static int mtk_disp_pwm_probe(struct platform_device *pdev)
 	if (IS_ERR(mdp->clk_mm))
 		return dev_err_probe(&pdev->dev, PTR_ERR(mdp->clk_mm),
 				     "Failed to get mm clock\n");
+
+	mdp->pinctrl = devm_pinctrl_get(&pdev->dev);
+	if (!IS_ERR(mdp->pinctrl)) {
+		struct pinctrl_state *on, *off;
+
+		on = pinctrl_lookup_state(mdp->pinctrl, PINCTRL_STATE_DEFAULT);
+		off = pinctrl_lookup_state(mdp->pinctrl, PINCTRL_STATE_SLEEP);
+		if (!IS_ERR(on) && !IS_ERR(off)) {
+			mdp->pins_on = on;
+			mdp->pins_off = off;
+		}
+	}
 
 	chip->ops = &mtk_disp_pwm_ops;
 
