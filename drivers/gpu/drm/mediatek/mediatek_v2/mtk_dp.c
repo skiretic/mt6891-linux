@@ -2799,11 +2799,24 @@ void mdrv_DPTx_I2S_Audio_Enable(struct mtk_dp *mtk_dp, bool bEnable)
 	}
 }
 
+/*
+ * rp4pro: REG_30BC[10:8] is encoded differently on the two DPTX generations.
+ * MT6895 (this driver's origin): 4 = /2.  MT6885 family (the handheld; vendor
+ * 4.19 driver, the stock log "I2S Set Audio M Divider = /2", and mainline's
+ * MT8195 AUDIO_M_CODE_MULT_DIV_SEL_DP_ENC0_P0_DIV_2 = 5 << 8): 4 is not a
+ * valid code, 5 = /2.  The audio clock regeneration (Maud) is wrong with 4.
+ */
+#define RP4_AUDIO_MDIV_2	(mtk_dp_rp4_is_mt6885() ? 5 : 4)
+
 void mdrv_DPTx_I2S_Audio_Set_MDiv(struct mtk_dp *mtk_dp, u8 ucDiv)
 {
-	char bTable[7][5] = {"X2", "X4", "X8", "/2", "/4", "N/A", "/8"};
+	static const char bTable[2][7][5] = {
+		{"X2", "X4", "X8", "/2", "/4", "N/A", "/8"},	/* MT6895 */
+		{"X2", "X4", "X8", "N/A", "/2", "/4", "/8"},	/* MT6885 */
+	};
 
-	DPTXMSG("I2S Set Audio M Divider = %s\n", bTable[ucDiv-1]);
+	DPTXMSG("I2S Set Audio M Divider = %s\n",
+		bTable[mtk_dp_rp4_is_mt6885()][ucDiv - 1]);
 	mhal_DPTx_Audio_M_Divider_Setting(mtk_dp, ucDiv);
 }
 
@@ -2884,7 +2897,7 @@ void mdrv_DPTx_I2S_Audio_Config(struct mtk_dp *mtk_dp)
 		ucFs, ucWordlength);
 
 	mhal_DPTx_Audio_PG_EN(mtk_dp, ucChannel, ucFs, false);
-	mdrv_DPTx_I2S_Audio_Set_MDiv(mtk_dp, 4);
+	mdrv_DPTx_I2S_Audio_Set_MDiv(mtk_dp, RP4_AUDIO_MDIV_2);
 }
 
 void mdrv_DPTx_I2S_Audio_SDP_Channel_Setting(struct mtk_dp *mtk_dp,

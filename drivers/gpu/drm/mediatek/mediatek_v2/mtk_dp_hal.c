@@ -983,8 +983,11 @@ void mhal_DPTx_Audio_PG_EN(struct mtk_dp *mtk_dp, BYTE Channel,
 	//enable audio reset
 	msWriteByteMask(mtk_dp, REG_33F4_DP_ENCODER1_P0, BIT(0), BIT(0));
 
-	// enable audio sample arrange
-	mhal_DPTx_audio_sample_arrange(mtk_dp, TRUE);
+	/*
+	 * enable audio sample arrange.  rp4pro: an MT6895 addition; the MT6885
+	 * 4.19 driver never writes REG_3374 (mainline: MT8188 only, not MT8195).
+	 */
+	RP4_MT6895_ONLY(mhal_DPTx_audio_sample_arrange(mtk_dp, TRUE));
 }
 
 #if (DPTX_AutoTest_ENABLE == 0x1) && (DPTX_PHY_TEST_PATTERN_EN == 0x1)
