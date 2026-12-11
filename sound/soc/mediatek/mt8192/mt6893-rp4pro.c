@@ -25,6 +25,16 @@
  *
  * Headset detection is the MT6359 ACCDET block (mediatek,accdet).
  *
+ * DisplayPort over USB-C (SoC-internal, no pins):
+ *
+ *   AFE HDMI memif (Playback_HDMI, PCM device 2) -> TDM_DPTX -> DPTX codec
+ *     ("mediatek,dptx-codec" = the dp_tx node, an hdmi-codec child device of
+ *     the DRM DisplayPort driver), with the "DP Jack".
+ *
+ * This part is optional: without the property, or while that codec is not
+ * registered, the card comes up without the two DisplayPort links rather
+ * than deferring, so the speakers never wait for the display side.
+ *
  * The AFE connection matrix (e.g. "ADDA_DL_CH1 DL1_CH1") and the codec muxes
  * are left to user space (amixer/UCM), as on other MediaTek boards.
  */
@@ -54,6 +64,7 @@
 
 enum {
 	RP4PRO_JACK_HEADSET,
+	RP4PRO_JACK_DP,
 	RP4PRO_JACK_MAX,
 };
 
@@ -314,6 +325,50 @@ static const struct snd_soc_ops rp4pro_adda_ops = {
 	.hw_params = rp4pro_adda_hw_params,
 };
 
+/* DisplayPort: 256 fs master clock from the APLL of the rate's family */
+static int rp4pro_dptx_hw_params(struct snd_pcm_substream *substream,
+				 struct snd_pcm_hw_params *params)
+{
+	struct snd_soc_pcm_runtime *rtd = snd_soc_substream_to_rtd(substream);
+	struct snd_soc_dai *cpu_dai = snd_soc_rtd_to_cpu(rtd, 0);
+
+	return snd_soc_dai_set_sysclk(cpu_dai, 0, params_rate(params) * 256,
+				      SND_SOC_CLOCK_OUT);
+}
+
+static const struct snd_soc_ops rp4pro_dptx_ops = {
+	.hw_params = rp4pro_dptx_hw_params,
+};
+
+/* A card without the DP jack is still a card: never fail the bind here. */
+static int rp4pro_dptx_codec_init(struct snd_soc_pcm_runtime *rtd)
+{
+	struct mtk_soc_card_data *soc_card_data =
+		snd_soc_card_get_drvdata(rtd->card);
+	struct snd_soc_jack *jack =
+		&soc_card_data->card_data->jacks[RP4PRO_JACK_DP];
+	struct snd_soc_component *cmpnt_codec =
+		snd_soc_rtd_to_codec(rtd, 0)->component;
+	int ret;
+
+	ret = snd_soc_card_jack_new(rtd->card, "DP Jack", SND_JACK_AVOUT, jack);
+	if (!ret)
+		ret = snd_soc_component_set_jack(cmpnt_codec, jack, NULL);
+	if (ret)
+		dev_warn(rtd->dev, "no DP Jack (%d)\n", ret);
+
+	return 0;
+}
+
+static int rp4pro_dp_playback_startup(struct snd_pcm_substream *substream)
+{
+	return mtk_soundcard_startup(substream, MTK_CONSTRAINT_HDMIDP);
+}
+
+static const struct snd_soc_ops rp4pro_dp_playback_ops = {
+	.startup = rp4pro_dp_playback_startup,
+};
+
 /* FE */
 SND_SOC_DAILINK_DEFS(playback1,
 		     DAILINK_COMP_ARRAY(COMP_CPU("DL1")),
@@ -325,6 +380,11 @@ SND_SOC_DAILINK_DEFS(capture1,
 		     DAILINK_COMP_ARRAY(COMP_DUMMY()),
 		     DAILINK_COMP_ARRAY(COMP_EMPTY()));
 
+SND_SOC_DAILINK_DEFS(playback_hdmi,
+		     DAILINK_COMP_ARRAY(COMP_CPU("HDMI")),
+		     DAILINK_COMP_ARRAY(COMP_DUMMY()),
+		     DAILINK_COMP_ARRAY(COMP_EMPTY()));
+
 /* BE: codecs come from the device tree (link-name + codec { sound-dai }) */
 SND_SOC_DAILINK_DEFS(adda,
 		     DAILINK_COMP_ARRAY(COMP_CPU("ADDA")),
@@ -333,6 +393,12 @@ SND_SOC_DAILINK_DEFS(adda,
 
 SND_SOC_DAILINK_DEFS(adda_ch34,
 		     DAILINK_COMP_ARRAY(COMP_CPU("ADDA_CH34")),
+		     DAILINK_COMP_ARRAY(COMP_EMPTY()),
+		     DAILINK_COMP_ARRAY(COMP_EMPTY()));
+
+/* BE: codec from "mediatek,dptx-codec", see rp4pro_dp_audio_setup() */
+SND_SOC_DAILINK_DEFS(tdm_dptx,
+		     DAILINK_COMP_ARRAY(COMP_CPU("TDM_DPTX")),
 		     DAILINK_COMP_ARRAY(COMP_EMPTY()),
 		     DAILINK_COMP_ARRAY(COMP_EMPTY()));
 
@@ -359,6 +425,20 @@ static struct snd_soc_dai_link rp4pro_dai_links[] = {
 		.ops = &mtk_soundcard_common_capture_ops,
 		SND_SOC_DAILINK_REG(capture1),
 	},
+	{
+		/*
+		 * HDMI memif -> TDM_DPTX -> DisplayPort.  Third in the list
+		 * so that it is PCM device 2; left out without the DP codec.
+		 */
+		.name = "Playback_HDMI",
+		.stream_name = "Playback_HDMI",
+		.trigger = { SND_SOC_DPCM_TRIGGER_PRE,
+			     SND_SOC_DPCM_TRIGGER_PRE },
+		.dynamic = 1,
+		.playback_only = 1,
+		.ops = &rp4pro_dp_playback_ops,
+		SND_SOC_DAILINK_REG(playback_hdmi),
+	},
 	/* Back ends */
 	{
 		/*
@@ -382,7 +462,19 @@ static struct snd_soc_dai_link rp4pro_dai_links[] = {
 		.ops = &rp4pro_adda_ops,
 		SND_SOC_DAILINK_REG(adda_ch34),
 	},
+	{
+		/* TDM transmitter -> AFE_DPTX_CON -> DPTX (SoC-internal) */
+		.name = "TDM_DPTX_BE",
+		.no_pcm = 1,
+		.playback_only = 1,
+		.init = rp4pro_dptx_codec_init,
+		.ops = &rp4pro_dptx_ops,
+		SND_SOC_DAILINK_REG(tdm_dptx),
+	},
 };
+
+/* The same list without the two DisplayPort links */
+static struct snd_soc_dai_link rp4pro_dai_links_nodp[ARRAY_SIZE(rp4pro_dai_links) - 2];
 
 static struct snd_soc_card rp4pro_card = {
 	.name = CARD_NAME,
@@ -442,6 +534,67 @@ static int rp4pro_parse_aux_devs(struct snd_soc_card *card)
 	return devm_add_action_or_reset(dev, rp4pro_put_aux_nodes, card);
 }
 
+/*
+ * DisplayPort audio is an extra, the speakers are not: decide here, before
+ * the card is registered, whether its codec exists.
+ *
+ * The codec is a child device of the DRM DisplayPort driver, bound by
+ * snd-soc-hdmi-codec.  It is named by a phandle property and not by a
+ * dai-link-N node on purpose: the common code turns a missing codec of a
+ * dai-link node into -EPROBE_DEFER for the whole card (no sound at all until
+ * the display side is complete, which it may never be), and a link name it
+ * does not know into -EINVAL.  Here a missing codec only costs the DP PCM;
+ * rebinding the card (or reloading this module) once the codec is there
+ * brings it back.
+ */
+static int rp4pro_dp_audio_setup(struct snd_soc_card *card)
+{
+	struct device *dev = card->dev;
+	struct of_phandle_args args = { };
+	struct snd_soc_dai_link *link;
+	const char *why;
+	int i, n = 0, ret;
+
+	/*
+	 * No card without the AFE (the registration would defer for DL1 just
+	 * the same); waiting for it here gives the TDM_DPTX test a meaning.
+	 */
+	if (!snd_soc_find_dai_with_mutex(playback1_cpus))
+		return dev_err_probe(dev, -EPROBE_DEFER, "waiting for the AFE\n");
+
+	args.np = of_parse_phandle(dev->of_node, "mediatek,dptx-codec", 0);
+	if (!args.np) {
+		why = "no mediatek,dptx-codec property";
+	} else if (!snd_soc_find_dai_with_mutex(tdm_dptx_cpus)) {
+		/* an AFE module without it would defer the card for good */
+		of_node_put(args.np);
+		why = "the AFE driver has no TDM_DPTX DAI";
+	} else {
+		ret = snd_soc_get_dlc(&args, &tdm_dptx_codecs[0]);
+		if (!ret)	/* node reference: clean_card_reference() */
+			return 0;
+		of_node_put(args.np);
+		why = ret == -EPROBE_DEFER ?
+		      "its codec is not registered (DP driver, snd-soc-hdmi-codec)" :
+		      "codec lookup failed";
+	}
+
+	dev_warn(dev, "no DisplayPort PCM: %s\n", why);
+
+	for_each_card_prelinks(card, i, link) {
+		if (link->cpus == playback_hdmi_cpus ||
+		    link->cpus == tdm_dptx_cpus)
+			continue;
+		if (n == ARRAY_SIZE(rp4pro_dai_links_nodp))
+			return -EINVAL;
+		rp4pro_dai_links_nodp[n++] = *link;
+	}
+	card->dai_link = rp4pro_dai_links_nodp;
+	card->num_links = n;
+
+	return 0;
+}
+
 static int rp4pro_soc_card_probe(struct mtk_soc_card_data *soc_card_data,
 				 bool legacy)
 {
@@ -467,6 +620,10 @@ static int rp4pro_soc_card_probe(struct mtk_soc_card_data *soc_card_data,
 	if (ret)
 		return ret;
 
+	ret = rp4pro_dp_audio_setup(card);
+	if (ret)
+		return ret;
+
 	/*
 	 * Named pin states for the MTKAIF pads (aud_clk_mosi_*,
 	 * aud_dat_mosi_*, aud_dat_mosi_ch34_*, ...): the ADDA DAIs switch them
@@ -480,6 +637,12 @@ static const unsigned int rp4pro_pcm_playback_rates[] = { 44100, 48000 };
 /* One mic; 2 channels = the same mic twice (UL1_CH1/CH2 <- ADDA_UL_CH1). */
 static const unsigned int rp4pro_pcm_capture_channels[] = { 1, 2 };
 static const unsigned int rp4pro_pcm_capture_rates[] = { 48000 };
+/*
+ * DisplayPort: stereo, 48 kHz family (APLL2); the sink's ELD narrows the
+ * rates further.  Stock runs the link at 192 kHz.
+ */
+static const unsigned int rp4pro_pcm_dp_channels[] = { 2 };
+static const unsigned int rp4pro_pcm_dp_rates[] = { 48000, 96000, 192000 };
 
 static const struct mtk_pcm_constraints_data rp4pro_pcm_constraints[] = {
 	[MTK_CONSTRAINT_PLAYBACK] = {
@@ -502,6 +665,16 @@ static const struct mtk_pcm_constraints_data rp4pro_pcm_constraints[] = {
 			.count = ARRAY_SIZE(rp4pro_pcm_capture_rates),
 		},
 	},
+	[MTK_CONSTRAINT_HDMIDP] = {
+		.channels = &(const struct snd_pcm_hw_constraint_list) {
+			.list = rp4pro_pcm_dp_channels,
+			.count = ARRAY_SIZE(rp4pro_pcm_dp_channels),
+		},
+		.rates = &(const struct snd_pcm_hw_constraint_list) {
+			.list = rp4pro_pcm_dp_rates,
+			.count = ARRAY_SIZE(rp4pro_pcm_dp_rates),
+		},
+	},
 };
 
 static const struct mtk_soundcard_pdata rp4pro_pdata = {
@@ -520,9 +693,23 @@ static const struct of_device_id rp4pro_dt_match[] = {
 	{ /* sentinel */ }
 };
 MODULE_DEVICE_TABLE(of, rp4pro_dt_match);
+/* the DisplayPort codec's driver; without it the card has no DP PCM */
+MODULE_SOFTDEP("pre: snd-soc-hdmi-codec");
+
+/*
+ * The card is static: a bind that left DisplayPort out replaced its link
+ * list.  Start every bind from the full list again.
+ */
+static int rp4pro_probe(struct platform_device *pdev)
+{
+	rp4pro_card.dai_link = rp4pro_dai_links;
+	rp4pro_card.num_links = ARRAY_SIZE(rp4pro_dai_links);
+
+	return mtk_soundcard_common_probe(pdev);
+}
 
 static struct platform_driver rp4pro_driver = {
-	.probe = mtk_soundcard_common_probe,
+	.probe = rp4pro_probe,
 	.driver = {
 		.name = DRIVER_NAME,
 		.of_match_table = rp4pro_dt_match,
