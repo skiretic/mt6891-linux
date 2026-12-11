@@ -92,7 +92,15 @@
 /* Speaker amplifiers (stock: clock-frequency 400 kHz, no pinctrl) */
 &i2c7 {
 	status = "okay";
-	clock-frequency = <400000>;
+	/*
+	 * 100 kHz, not stock's 400 kHz: at 400 kHz on mainline the amps
+	 * NACK their address on some boots, one or both, while Android
+	 * reads both the same boot (2026-12-11; same pad config in both).
+	 * The touch bus (i2c0) showed the same failure and was fixed the
+	 * same way.  The amps take a few register writes per stream, so
+	 * speed does not matter here.
+	 */
+	clock-frequency = <100000>;
 
 	spk_amp0: audio-codec@58 {
 		compatible = "awinic,aw87390";
