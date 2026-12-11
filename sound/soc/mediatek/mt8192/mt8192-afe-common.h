@@ -62,6 +62,7 @@ enum {
 	MT8192_DAI_PCM_1,
 	MT8192_DAI_PCM_2,
 	MT8192_DAI_TDM,
+	MT8192_DAI_TDM_DPTX,	/* MT6893 only: TDM -> DisplayPort encoder */
 	MT8192_DAI_NUM,
 };
 

@@ -5,6 +5,7 @@
 // Copyright (c) 2020 MediaTek Inc.
 // Author: Shane Chien <shane.chien@mediatek.com>
 
+#include <linux/of.h>
 #include <linux/regmap.h>
 #include <sound/pcm_params.h>
 
@@ -24,6 +25,8 @@ struct mtk_afe_tdm_priv {
 	int mclk_multiple; /* according to sample rate */
 	int mclk_rate;
 	int mclk_apll;
+	bool mclk_on;	/* supply widgets, for a format change while they are on */
+	bool bck_on;
 };
 
 enum {
@@ -66,6 +69,20 @@ enum  {
 	TDM_CH_START_O36_O37,
 	TDM_CH_ZERO,
 };
+
+/* AFE_DPTX_CON fields (MT6893) */
+enum {
+	DPTX_CHANNEL_2 = 0,
+	DPTX_CHANNEL_8 = 1,
+};
+
+enum {
+	DPTX_WLEN_24_BIT = 0,
+	DPTX_WLEN_16_BIT = 1,
+};
+
+/* AFE_HDMI_CONN0 with output channel n fed from memif channel n */
+#define HDMI_CONN_IDENTITY	0x00fac688
 
 static unsigned int get_tdm_wlen(snd_pcm_format_t format)
 {
@@ -238,6 +255,9 @@ enum {
 
 static int get_tdm_id_by_name(const char *name)
 {
+	if (strstr(name, "DPTX"))
+		return MT8192_DAI_TDM_DPTX;
+
 	return MT8192_DAI_TDM;
 }
 
@@ -299,8 +319,10 @@ static int mtk_tdm_bck_en_event(struct snd_soc_dapm_widget *w,
 		ret = mt8192_mck_enable(afe, tdm_priv->bck_id, tdm_priv->bck_rate);
 		if (ret)
 			return ret;
+		tdm_priv->bck_on = true;
 		break;
 	case SND_SOC_DAPM_POST_PMD:
+		tdm_priv->bck_on = false;
 		mt8192_mck_disable(afe, tdm_priv->bck_id);
 		break;
 	default:
@@ -334,9 +356,18 @@ static int mtk_tdm_mck_en_event(struct snd_soc_dapm_widget *w,
 		ret = mt8192_mck_enable(afe, tdm_priv->mclk_id, tdm_priv->mclk_rate);
 		if (ret)
 			return ret;
+		tdm_priv->mclk_on = true;
 		break;
 	case SND_SOC_DAPM_POST_PMD:
-		tdm_priv->mclk_rate = 0;
+		tdm_priv->mclk_on = false;
+		/*
+		 * "TDM" recalculates an unset rate at the next hw_params.
+		 * "TDM_DPTX" sets it at every hw_params and keeps it: a
+		 * delayed power-down may still come between a new stream's
+		 * hw_params and its prepare.
+		 */
+		if (tdm_priv->id != MT8192_DAI_TDM_DPTX)
+			tdm_priv->mclk_rate = 0;
 		mt8192_mck_disable(afe, tdm_priv->mclk_id);
 		break;
 	default:
@@ -487,6 +518,41 @@ static const struct snd_soc_dapm_route mtk_dai_tdm_routes[] = {
 	{"TDM_BCK", NULL, "TDM_MCK"},
 	{"TDM_MCK", NULL, APLL1_W_NAME, mtk_afe_tdm_apll_connect},
 	{"TDM_MCK", NULL, APLL2_W_NAME, mtk_afe_tdm_apll_connect},
+};
+
+/*
+ * MT6893 (MT6885 family): the TDM transmitter also feeds the SoC's
+ * DisplayPort encoder, through AFE_DPTX_CON.  No pads are involved.  The
+ * "TDM_DPTX" back end shares the HDMI memif, the HDMI_CHn_MUX controls and
+ * the I2S4 MCK/BCK dividers with "TDM"; only one of the two can run.
+ */
+static const struct snd_soc_dapm_widget mtk_dai_tdm_dptx_widgets[] = {
+	SND_SOC_DAPM_SUPPLY_S("TDM_DPTX_BCK", SUPPLY_SEQ_TDM_BCK_EN,
+			      SND_SOC_NOPM, 0, 0,
+			      mtk_tdm_bck_en_event,
+			      SND_SOC_DAPM_PRE_PMU | SND_SOC_DAPM_POST_PMD),
+
+	SND_SOC_DAPM_SUPPLY_S("TDM_DPTX_MCK", SUPPLY_SEQ_TDM_MCK_EN,
+			      SND_SOC_NOPM, 0, 0,
+			      mtk_tdm_mck_en_event,
+			      SND_SOC_DAPM_PRE_PMU | SND_SOC_DAPM_POST_PMD),
+};
+
+static const struct snd_soc_dapm_route mtk_dai_tdm_dptx_routes[] = {
+	{"TDM_DPTX", NULL, "HDMI_CH0_MUX"},
+	{"TDM_DPTX", NULL, "HDMI_CH1_MUX"},
+	{"TDM_DPTX", NULL, "HDMI_CH2_MUX"},
+	{"TDM_DPTX", NULL, "HDMI_CH3_MUX"},
+	{"TDM_DPTX", NULL, "HDMI_CH4_MUX"},
+	{"TDM_DPTX", NULL, "HDMI_CH5_MUX"},
+	{"TDM_DPTX", NULL, "HDMI_CH6_MUX"},
+	{"TDM_DPTX", NULL, "HDMI_CH7_MUX"},
+
+	{"TDM_DPTX", NULL, "aud_tdm_clk"},
+	{"TDM_DPTX", NULL, "TDM_DPTX_BCK"},
+	{"TDM_DPTX_BCK", NULL, "TDM_DPTX_MCK"},
+	{"TDM_DPTX_MCK", NULL, APLL1_W_NAME, mtk_afe_tdm_apll_connect},
+	{"TDM_DPTX_MCK", NULL, APLL2_W_NAME, mtk_afe_tdm_apll_connect},
 };
 
 /* dai ops */
@@ -713,6 +779,150 @@ static const struct snd_soc_dai_ops mtk_dai_tdm_ops = {
 	.set_fmt = mtk_dai_tdm_set_fmt,
 };
 
+static unsigned int get_dptx_ch_enable_mask(unsigned int channels)
+{
+	return GENMASK(round_up(clamp(channels, 2U, 8U), 2) - 1, 0);
+}
+
+/*
+ * The register sequence of the MT6885 vendor driver (mt6885-dai-tdm.c,
+ * DAI "TDM_DPTX"), which differs from the MT8192 "TDM" DAI above: fixed
+ * I2S framing with BCK and LRCK inverted (the link is inside the SoC, so
+ * this is not a board choice), BCK invert in AFE_TDM_CON1 bit 1, one data
+ * line with all channels (BCK = rate * channels * slot width), no
+ * AFE_TDM_CON2, MCLK = 256 fs.
+ */
+static int mtk_dai_tdm_dptx_hw_params(struct snd_pcm_substream *substream,
+				      struct snd_pcm_hw_params *params,
+				      struct snd_soc_dai *dai)
+{
+	struct mtk_base_afe *afe = snd_soc_dai_get_drvdata(dai);
+	struct mt8192_afe_private *afe_priv = afe->platform_priv;
+	struct mtk_afe_tdm_priv *tdm_priv = afe_priv->dai_priv[dai->id];
+	struct snd_soc_dapm_context *dapm =
+		snd_soc_component_to_dapm(dai->component);
+	unsigned int rate = params_rate(params);
+	unsigned int channels = params_channels(params);
+	snd_pcm_format_t format = params_format(params);
+	bool s16 = snd_pcm_format_physical_width(format) <= 16;
+	unsigned int tdm_con;
+	int ret;
+
+	/* always 256 fs (a set_sysclk from the card gives the same) */
+	ret = mtk_dai_tdm_cal_mclk(afe, tdm_priv,
+				   rate * tdm_priv->mclk_multiple);
+	if (ret)
+		return ret;
+
+	tdm_priv->bck_rate = rate * channels *
+			     snd_pcm_format_physical_width(format);
+
+	if (tdm_priv->bck_rate > tdm_priv->mclk_rate ||
+	    tdm_priv->mclk_rate % tdm_priv->bck_rate) {
+		dev_err(afe->dev, "%s(), no BCK %d Hz from MCLK %d Hz\n",
+			__func__, tdm_priv->bck_rate, tdm_priv->mclk_rate);
+		return -EINVAL;
+	}
+
+	dev_dbg(afe->dev, "%s(), rate %d, channels %d, format %d, mclk_rate %d, bck_rate %d\n",
+		__func__, rate, channels, format,
+		tdm_priv->mclk_rate, tdm_priv->bck_rate);
+
+	/*
+	 * The dividers are programmed when the supply widgets power up.  They
+	 * stay up between two streams (same open PCM with a new format, or a
+	 * reopen within the power-down delay): give them the new rates here,
+	 * while the transmitter is stopped.  The DAPM lock keeps the supply
+	 * events away meanwhile.
+	 */
+	snd_soc_dapm_mutex_lock(dapm);
+	if (tdm_priv->mclk_on && tdm_priv->bck_on) {
+		mt8192_mck_disable(afe, tdm_priv->bck_id);
+		mt8192_mck_disable(afe, tdm_priv->mclk_id);
+		ret = mt8192_mck_enable(afe, tdm_priv->mclk_id,
+					tdm_priv->mclk_rate);
+		if (!ret)
+			ret = mt8192_mck_enable(afe, tdm_priv->bck_id,
+						tdm_priv->bck_rate);
+	}
+	snd_soc_dapm_mutex_unlock(dapm);
+	if (ret)
+		return ret;
+
+	tdm_con = 1 << TDM_BCK_INVERSE_SFT;
+	tdm_con |= 1 << LRCK_INVERSE_SFT;
+	tdm_con |= 1 << DELAY_DATA_SFT;
+	tdm_con |= 1 << LEFT_ALIGN_SFT;
+	tdm_con |= get_tdm_wlen(format) << WLEN_SFT;
+	tdm_con |= get_tdm_ch(channels) << CHANNEL_NUM_SFT;
+	tdm_con |= get_tdm_channel_bck(format) << CHANNEL_BCK_CYCLES_SFT;
+	tdm_con |= get_tdm_lrck_width(format) << LRCK_TDM_WIDTH_SFT;
+	regmap_write(afe->regmap, AFE_TDM_CON1, tdm_con);
+
+	regmap_update_bits(afe->regmap, AFE_DPTX_CON,
+			   DPTX_CHANNEL_ENABLE_MASK_SFT |
+			   DPTX_CHANNEL_NUM_MASK_SFT |
+			   DPTX_16_BIT_MASK_SFT,
+			   get_dptx_ch_enable_mask(channels) <<
+			   DPTX_CHANNEL_ENABLE_SFT |
+			   (channels > 2 ? DPTX_CHANNEL_8 : DPTX_CHANNEL_2) <<
+			   DPTX_CHANNEL_NUM_SFT |
+			   (s16 ? DPTX_WLEN_16_BIT : DPTX_WLEN_24_BIT) <<
+			   DPTX_16_BIT_SFT);
+
+	regmap_update_bits(afe->regmap, AFE_HDMI_OUT_CON0,
+			   HDMI_CH_NUM_MASK_SFT,
+			   channels << HDMI_CH_NUM_SFT);
+
+	return 0;
+}
+
+/*
+ * The HDMI memif (front end, triggered first on start and last on stop)
+ * switches HDMI_OUT_ON; this adds DPTX_ON and TDM_EN in the vendor order.
+ *
+ * The AFE interrupt handler only serves interrupts whose AFE_IRQ_MCU_EN bit
+ * is set, and nothing in this driver ever writes that register: IRQ31, the
+ * HDMI memif's period interrupt, is passed to the AP here (the vendor
+ * driver does it through its per-IRQ "irq_ap_en" field).  The register is
+ * volatile, so it is written while the AFE is powered.
+ */
+static int mtk_dai_tdm_dptx_trigger(struct snd_pcm_substream *substream,
+				    int cmd, struct snd_soc_dai *dai)
+{
+	struct mtk_base_afe *afe = snd_soc_dai_get_drvdata(dai);
+
+	switch (cmd) {
+	case SNDRV_PCM_TRIGGER_START:
+	case SNDRV_PCM_TRIGGER_RESUME:
+		regmap_update_bits(afe->regmap, AFE_IRQ_MCU_EN,
+				   IRQ31_MCU_EN_MASK_SFT,
+				   IRQ31_MCU_EN_MASK_SFT);
+		regmap_update_bits(afe->regmap, AFE_DPTX_CON,
+				   DPTX_ON_MASK_SFT, 0x1 << DPTX_ON_SFT);
+		regmap_update_bits(afe->regmap, AFE_TDM_CON1,
+				   TDM_EN_MASK_SFT, 0x1 << TDM_EN_SFT);
+		break;
+	case SNDRV_PCM_TRIGGER_STOP:
+	case SNDRV_PCM_TRIGGER_SUSPEND:
+		regmap_update_bits(afe->regmap, AFE_TDM_CON1,
+				   TDM_EN_MASK_SFT, 0);
+		regmap_update_bits(afe->regmap, AFE_DPTX_CON,
+				   DPTX_ON_MASK_SFT, 0);
+		break;
+	default:
+		break;
+	}
+
+	return 0;
+}
+
+static const struct snd_soc_dai_ops mtk_dai_tdm_dptx_ops = {
+	.hw_params = mtk_dai_tdm_dptx_hw_params,
+	.trigger = mtk_dai_tdm_dptx_trigger,
+	.set_sysclk = mtk_dai_tdm_set_sysclk,
+};
+
 /* dai driver */
 #define MTK_TDM_RATES (SNDRV_PCM_RATE_8000_48000 |\
 		       SNDRV_PCM_RATE_88200 |\
@@ -736,6 +946,21 @@ static struct snd_soc_dai_driver mtk_dai_tdm_driver[] = {
 			.formats = MTK_TDM_FORMATS,
 		},
 		.ops = &mtk_dai_tdm_ops,
+	},
+};
+
+static struct snd_soc_dai_driver mtk_dai_tdm_dptx_driver[] = {
+	{
+		.name = "TDM_DPTX",
+		.id = MT8192_DAI_TDM_DPTX,
+		.playback = {
+			.stream_name = "TDM_DPTX",
+			.channels_min = 2,
+			.channels_max = 8,
+			.rates = MTK_TDM_RATES,
+			.formats = MTK_TDM_FORMATS,
+		},
+		.ops = &mtk_dai_tdm_dptx_ops,
 	},
 };
 
@@ -780,6 +1005,39 @@ int mt8192_dai_tdm_register(struct mtk_base_afe *afe)
 		return -ENOMEM;
 
 	afe_priv->dai_priv[MT8192_DAI_TDM] = tdm_priv;
+
+	if (!of_device_is_compatible(afe->dev->of_node, "mediatek,mt6893-audio"))
+		return 0;
+
+	/* MT6893: second back end on the same transmitter, to the DPTX */
+	dai = devm_kzalloc(afe->dev, sizeof(*dai), GFP_KERNEL);
+	if (!dai)
+		return -ENOMEM;
+
+	list_add(&dai->list, &afe->sub_dais);
+
+	dai->dai_drivers = mtk_dai_tdm_dptx_driver;
+	dai->num_dai_drivers = ARRAY_SIZE(mtk_dai_tdm_dptx_driver);
+	dai->dapm_widgets = mtk_dai_tdm_dptx_widgets;
+	dai->num_dapm_widgets = ARRAY_SIZE(mtk_dai_tdm_dptx_widgets);
+	dai->dapm_routes = mtk_dai_tdm_dptx_routes;
+	dai->num_dapm_routes = ARRAY_SIZE(mtk_dai_tdm_dptx_routes);
+
+	tdm_priv = init_tdm_priv_data(afe);
+	if (!tdm_priv)
+		return -ENOMEM;
+
+	tdm_priv->mclk_multiple = 256;
+	tdm_priv->id = MT8192_DAI_TDM_DPTX;
+	afe_priv->dai_priv[MT8192_DAI_TDM_DPTX] = tdm_priv;
+
+	/*
+	 * The register's reset value (0) feeds every output channel from
+	 * memif channel 0, i.e. the left channel on both sides.  The regmap
+	 * is cache-only here; the value reaches the hardware with the first
+	 * runtime resume, and the HDMI_CHn_MUX controls start from it.
+	 */
+	regmap_write(afe->regmap, AFE_HDMI_CONN0, HDMI_CONN_IDENTITY);
 
 	return 0;
 }

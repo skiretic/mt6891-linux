@@ -2014,6 +2014,7 @@ enum {
 
 /* AFE_IRQ_MCU_EN */
 #define IRQ31_MCU_EN_SFT                               31
+#define IRQ31_MCU_EN_MASK_SFT                          (0x1 << 31)
 #define IRQ30_MCU_EN_SFT                               30
 #define IRQ29_MCU_EN_SFT                               29
 #define IRQ28_MCU_EN_SFT                               28
@@ -2108,6 +2109,28 @@ enum {
 #define LRCK_TDM_WIDTH_SFT                             24
 #define LRCK_TDM_WIDTH_MASK                            0xff
 #define LRCK_TDM_WIDTH_MASK_SFT                        (0xff << 24)
+
+/*
+ * AFE_TDM_CON1 on MT6885/MT6893: the BCK invert bit is here (the MT8192
+ * field is AUDIO_TOP_CON3 bit 3, BCK_INVERSE_SFT).
+ */
+#define TDM_BCK_INVERSE_SFT                            1
+#define TDM_BCK_INVERSE_MASK                           0x1
+#define TDM_BCK_INVERSE_MASK_SFT                       (0x1 << 1)
+
+/* AFE_DPTX_CON (MT6885/MT6893: TDM transmitter -> DisplayPort encoder) */
+#define DPTX_CHANNEL_ENABLE_SFT                        8
+#define DPTX_CHANNEL_ENABLE_MASK                       0xff
+#define DPTX_CHANNEL_ENABLE_MASK_SFT                   (0xff << 8)
+#define DPTX_16_BIT_SFT                                2
+#define DPTX_16_BIT_MASK                               0x1
+#define DPTX_16_BIT_MASK_SFT                           (0x1 << 2)
+#define DPTX_CHANNEL_NUM_SFT                           1
+#define DPTX_CHANNEL_NUM_MASK                          0x1
+#define DPTX_CHANNEL_NUM_MASK_SFT                      (0x1 << 1)
+#define DPTX_ON_SFT                                    0
+#define DPTX_ON_MASK                                   0x1
+#define DPTX_ON_MASK_SFT                               (0x1 << 0)
 
 /* AFE_TDM_CON2 */
 #define ST_CH_PAIR_SOUT0_SFT                           0
@@ -2588,6 +2611,8 @@ enum {
 #define PCM2_INTF_CON                                  0x053c
 #define AFE_TDM_CON1                                   0x0548
 #define AFE_TDM_CON2                                   0x054c
+#define AFE_DPTX_CON                                   0x0558
+#define AFE_DPTX_MON                                   0x055c
 #define AFE_I2S_CON6                                   0x0564
 #define AFE_I2S_CON7                                   0x0568
 #define AFE_I2S_CON8                                   0x056c

@@ -1985,6 +1985,7 @@ static bool mt8192_is_volatile_reg(struct device *dev, unsigned int reg)
 	case AFE_DAC_CON0:
 	case AFE_IRQ_MCU_CON0:
 	case AFE_IRQ_MCU_EN:
+	case AFE_DPTX_MON:
 		return true;
 	default:
 		return false;
