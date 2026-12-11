@@ -8,3 +8,19 @@
 
 #include "mt6893-retroid-rp4pro-drm-gpu.dts"
 #include "mt6893-retroid-rp4pro-audio.dtsi"
+
+/*
+ * DisplayPort audio over USB-C (RP4-51).  SoC-internal: AFE HDMI memif ->
+ * TDM -> AFE_DPTX_CON -> DPTX, no pins.  The DPTX is the codec of the card's
+ * "TDM_DPTX_BE" link (an hdmi-codec child device of the dp_tx driver).  It is
+ * named by a property, not by a dai-link-N node, so that a card driver that
+ * does not know the link, or a codec that is not there, still gives the
+ * speaker card (mt6893-rp4pro.c, rp4pro_dp_audio_setup()).
+ */
+&dp_tx {
+	#sound-dai-cells = <0>;
+};
+
+&sound {
+	mediatek,dptx-codec = <&dp_tx>;
+};
