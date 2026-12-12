@@ -532,6 +532,32 @@ void panfrost_gpu_power_off(struct panfrost_device *pfdev)
 		dev_err(pfdev->base.dev, "l2 power transition timeout");
 }
 
+/*
+ * rp4pro (RP4-59): clean and invalidate the GPU caches and wait for it, with
+ * the GPU interrupt masked (the IRQ handler would eat the completion bit).
+ * For runtime suspend and reset, after jobs skipped their end-of-job clean
+ * (pfdev->l2_dirty): the dirty lines must reach memory before the L2 is
+ * powered off or reset.  The caller masks the GPU interrupt.
+ */
+int panfrost_gpu_clean_caches(struct panfrost_device *pfdev, u32 timeout_us)
+{
+	int ret;
+	u32 val;
+
+	gpu_write(pfdev, GPU_INT_CLEAR, GPU_IRQ_CLEAN_CACHES_COMPLETED);
+	gpu_write(pfdev, GPU_CMD, GPU_CMD_CLEAN_INV_CACHES);
+	ret = readl_relaxed_poll_timeout(pfdev->iomem + GPU_INT_RAWSTAT, val,
+					 val & GPU_IRQ_CLEAN_CACHES_COMPLETED,
+					 1, timeout_us);
+	gpu_write(pfdev, GPU_INT_CLEAR, GPU_IRQ_CLEAN_CACHES_COMPLETED);
+	if (ret)
+		dev_err(pfdev->base.dev, "GPU cache clean timed out\n");
+	else
+		WRITE_ONCE(pfdev->l2_dirty, false);
+
+	return ret;
+}
+
 void panfrost_gpu_suspend_irq(struct panfrost_device *pfdev)
 {
 	set_bit(PANFROST_COMP_BIT_GPU, pfdev->is_suspended);

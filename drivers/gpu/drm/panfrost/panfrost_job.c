@@ -67,6 +67,18 @@ module_param_named(submit_wq, panfrost_submit_wq, uint, 0444);
 MODULE_PARM_DESC(submit_wq,
 		 "Scheduler workqueue: 0 upstream, 1 per-CPU, 2 high priority, 3 per-CPU + high priority (rp4pro, default 0)");
 
+/*
+ * rp4pro (RP4-59): honour PANFROST_JD_REQ_RP4PRO_SKIP_CACHE_START/END, i.e.
+ * leave out the job slot's cache clean+invalidate at the start or end of a
+ * job that asks for it.  0 = flush around every job as upstream does (the
+ * bits are still accepted, so userspace keeps working).  Can be switched at
+ * any time; read when a job is written to the hardware.
+ */
+static bool panfrost_skip_cache_flush = true;
+module_param_named(skip_cache_flush, panfrost_skip_cache_flush, bool, 0644);
+MODULE_PARM_DESC(skip_cache_flush,
+		 "Honour the SKIP_CACHE_START/END job bits (rp4pro, default 1; 0 = flush around every job)");
+
 /* Passes over JOB_INT_RAWSTAT per hard interrupt, see panfrost_jm_irq_handler(). */
 #define PANFROST_JOB_HARDIRQ_PASSES 4
 
@@ -477,10 +489,25 @@ static int panfrost_job_hw_submit(struct panfrost_job *job, int js)
 
 	/* start MMU, medium priority, cache clean/flush on end, clean/flush on
 	 * start */
-	cfg |= JS_CONFIG_THREAD_PRI(8) |
-		JS_CONFIG_START_FLUSH_CLEAN_INVALIDATE |
-		JS_CONFIG_END_FLUSH_CLEAN_INVALIDATE |
-		panfrost_get_job_chain_flag(job);
+	cfg |= JS_CONFIG_THREAD_PRI(8) | panfrost_get_job_chain_flag(job);
+
+	/* rp4pro (RP4-59): as kbase does for BASE_JD_REQ_SKIP_CACHE_START/END,
+	 * no cache maintenance (START/END_FLUSH_NO_ACTION = 0) where the job
+	 * asks for none.  The L2 is physically tagged and shared by all
+	 * address spaces, so skipped flushes only delay the clean of the
+	 * submitting file's own writes: the next job without the bit (of any
+	 * file), an AS switch (FLUSH_MEM in panfrost_mmu_enable), an unmap
+	 * (FLUSH_MEM while l2_dirty, see panfrost_mmu_unmap), runtime suspend
+	 * and reset (panfrost_gpu_clean_caches) all clean it. */
+	if (!(job->requirements & PANFROST_JD_REQ_RP4PRO_SKIP_CACHE_START) ||
+	    !READ_ONCE(panfrost_skip_cache_flush))
+		cfg |= JS_CONFIG_START_FLUSH_CLEAN_INVALIDATE;
+
+	if (!(job->requirements & PANFROST_JD_REQ_RP4PRO_SKIP_CACHE_END) ||
+	    !READ_ONCE(panfrost_skip_cache_flush))
+		cfg |= JS_CONFIG_END_FLUSH_CLEAN_INVALIDATE;
+	else
+		WRITE_ONCE(pfdev->l2_dirty, true);
 
 	if (panfrost_has_hw_feature(pfdev, HW_FEATURE_FLUSH_REDUCTION))
 		cfg |= JS_CONFIG_ENABLE_FLUSH_REDUCTION;
@@ -1013,6 +1040,16 @@ panfrost_reset(struct panfrost_device *pfdev,
 	}
 	memset(pfdev->jobs, 0, sizeof(pfdev->jobs));
 	spin_unlock_irqrestore(&pfdev->js->job_lock, flags);
+
+	/* rp4pro (RP4-59): best effort, write back what jobs that skipped
+	 * their end-of-job clean left in the L2 before the reset drops it.
+	 * Short timeout: the GPU may be stuck. */
+	if (READ_ONCE(pfdev->l2_dirty) && !READ_ONCE(pfdev->wedged)) {
+		gpu_write(pfdev, GPU_INT_MASK, 0);
+		synchronize_irq(pfdev->gpu_irq);
+		panfrost_gpu_clean_caches(pfdev, 5000);
+		WRITE_ONCE(pfdev->l2_dirty, false);
+	}
 
 	/* Proceed with reset now. */
 	panfrost_device_reset(pfdev, false);

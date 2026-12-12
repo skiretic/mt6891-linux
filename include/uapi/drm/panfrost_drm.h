@@ -51,6 +51,27 @@ extern "C" {
 
 #define PANFROST_JD_REQ_FS (1 << 0)
 #define PANFROST_JD_REQ_CYCLE_COUNT (1 << 1)
+
+/*
+ * rp4pro, not upstream (bits kept far from the ones above): skip the GPU
+ * cache clean+invalidate that panfrost asks the job slot for at the start
+ * (SKIP_CACHE_START) or at the end (SKIP_CACHE_END) of this job, like kbase's
+ * BASE_JD_REQ_SKIP_CACHE_START/END.  The caches are then not cleaned and
+ * invalidated until a job without the matching bit starts or completes.
+ * Only for jobs of a series that userspace knows to be bracketed by jobs that
+ * do flush: no SKIP_CACHE_START if the CPU (or another device) may have
+ * written memory the job reads since the last job without the bit started,
+ * no SKIP_CACHE_END if the CPU (or another device) may read memory the job
+ * writes before a later job without the bit completes.  The slot flush is
+ * also what invalidates the shader cores' load/store and texture caches
+ * between jobs: when a job reads what an earlier job wrote and neither
+ * flushed in between, userspace must invalidate those caches itself (a
+ * CACHE_FLUSH job in the chain), or it reads stale data.  Kernels that do not
+ * know the bits refuse the submit (-EINVAL); DRM_PANFROST_PARAM_RP4PRO_JD_REQ
+ * says which bits a kernel takes.
+ */
+#define PANFROST_JD_REQ_RP4PRO_SKIP_CACHE_START (1u << 28)
+#define PANFROST_JD_REQ_RP4PRO_SKIP_CACHE_END (1u << 29)
 /**
  * struct drm_panfrost_submit - ioctl argument for submitting commands to the 3D
  * engine.
@@ -246,6 +267,13 @@ enum drm_panfrost_param {
  * userspace that submits independent job chains has to keep to three there.
  */
 #define DRM_PANFROST_PARAM_RP4PRO_AS_JOB_LIMIT	0x52503401
+
+/*
+ * rp4pro, not upstream: the PANFROST_JD_REQ_* bits this kernel accepts in
+ * drm_panfrost_submit.requirements (-EINVAL on kernels without the
+ * parameter: there only FS and CYCLE_COUNT).
+ */
+#define DRM_PANFROST_PARAM_RP4PRO_JD_REQ	0x52503402
 
 enum drm_panfrost_gpu_coherency {
 	DRM_PANFROST_GPU_COHERENCY_ACE_LITE = 0,

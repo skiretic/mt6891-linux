@@ -1170,6 +1170,10 @@ static int panfrost_device_runtime_suspend(struct device *dev)
 	panfrost_jm_suspend_irq(pfdev);
 	panfrost_mmu_suspend_irq(pfdev);
 	panfrost_gpu_suspend_irq(pfdev);
+	/* rp4pro (RP4-59): jobs that skipped their end-of-job clean may have
+	 * left dirty lines in the L2; write them back before it powers off. */
+	if (READ_ONCE(pfdev->l2_dirty))
+		panfrost_gpu_clean_caches(pfdev, 10000);
 	{
 		bool parked = chopin_l2_slow_begin(pfdev);
 		unsigned long saved = chopin_l2_lowrate_begin(pfdev);

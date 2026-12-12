@@ -652,9 +652,14 @@ void panfrost_mmu_unmap(struct panfrost_gem_mapping *mapping)
 		unmapped_len += pgsize * pgcount;
 	}
 
+	/* rp4pro (RP4-59): while jobs may have left dirty lines in the L2
+	 * (l2_dirty), FLUSH_MEM, which waits for outstanding accesses and
+	 * cleans the L1s and the L2, so nothing is written back to these
+	 * pages after they are freed. */
 	panfrost_mmu_flush_range_op(pfdev, mapping->mmu,
 				    mapping->mmnode.start << PAGE_SHIFT, len,
-				    READ_ONCE(panfrost_mmu_kbase_flush) ?
+				    (READ_ONCE(panfrost_mmu_kbase_flush) ||
+				     READ_ONCE(pfdev->l2_dirty)) ?
 				    AS_COMMAND_FLUSH_MEM : AS_COMMAND_FLUSH_PT);
 	mapping->active = false;
 	panfrost_map_hist_add(mapping->mmu, mapping->mmnode.start << PAGE_SHIFT,

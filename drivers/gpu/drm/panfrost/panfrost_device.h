@@ -161,6 +161,12 @@ struct panfrost_device {
 	struct panfrost_perfcnt *perfcnt;
 	bool profile_mode;
 
+	/* rp4pro (RP4-59): a job ran without its end-of-job cache clean
+	 * (PANFROST_JD_REQ_RP4PRO_SKIP_CACHE_END), so the L2 may hold dirty
+	 * lines that no later job has cleaned yet.  Cleared by the explicit
+	 * clean in runtime suspend and before a GPU reset. */
+	bool l2_dirty;
+
 	struct mutex sched_lock;
 
 	struct {

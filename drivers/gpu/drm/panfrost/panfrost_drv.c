@@ -30,7 +30,9 @@
 #include "panfrost_gpu.h"
 #include "panfrost_perfcnt.h"
 
-#define JOB_REQUIREMENTS (PANFROST_JD_REQ_FS | PANFROST_JD_REQ_CYCLE_COUNT)
+#define JOB_REQUIREMENTS (PANFROST_JD_REQ_FS | PANFROST_JD_REQ_CYCLE_COUNT | \
+			  PANFROST_JD_REQ_RP4PRO_SKIP_CACHE_START | \
+			  PANFROST_JD_REQ_RP4PRO_SKIP_CACHE_END)
 
 static bool unstable_ioctls;
 module_param_unsafe(unstable_ioctls, bool, 0600);
@@ -130,6 +132,10 @@ static int panfrost_ioctl_get_param(struct drm_device *ddev, void *data, struct 
 		param->value = NUM_JOB_SLOTS *
 			(panfrost_has_hw_feature(pfdev, HW_FEATURE_JOBCHAIN_DISAMBIGUATION) ?
 			 PANFROST_JOBS_PER_SLOT : 1);
+		break;
+
+	case DRM_PANFROST_PARAM_RP4PRO_JD_REQ:
+		param->value = JOB_REQUIREMENTS;
 		break;
 
 	default:
