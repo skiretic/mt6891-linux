@@ -76,6 +76,7 @@
 #include "../mml/mtk-mml.h"
 #include "../mml/mtk-mml-drm-adaptor.h"
 #include "../mml/mtk-mml-driver.h"
+#include <linux/moduleparam.h>
 #include <linux/pm_qos.h>
 
 static struct mtk_drm_property mtk_crtc_property[CRTC_PROP_MAX] = {
@@ -779,12 +780,26 @@ static int mtk_crtc_enable_vblank_thread(void *data)
  */
 #define MTK_VBLANK_CPU_LATENCY_US 100
 static struct pm_qos_request mtk_vblank_qos;
-static atomic_t mtk_vblank_qos_want;
+static atomic_t mtk_vblank_qos_want;	/* bit n: vblank is on on CRTC n */
+
+/*
+ * rp4pro: knobs for measuring the request on the handheld (both read at the
+ * next vblank on/off): the latency in us (0 = no request) and the CRTCs it
+ * applies to (bit 0 = built-in panel, bit 1 = DP; default panel only).
+ */
+static int rp4_vblank_qos_us = MTK_VBLANK_CPU_LATENCY_US;
+module_param(rp4_vblank_qos_us, int, 0644);
+MODULE_PARM_DESC(rp4_vblank_qos_us, "CPU wake-latency limit in us while vblank is on (0 = off)");
+static uint rp4_vblank_qos_crtcs = BIT(0);
+module_param(rp4_vblank_qos_crtcs, uint, 0644);
+MODULE_PARM_DESC(rp4_vblank_qos_crtcs, "CRTC mask for the vblank latency request (1 = panel, 2 = DP)");
 
 static void mtk_vblank_qos_work_fn(struct work_struct *work)
 {
-	s32 val = atomic_read(&mtk_vblank_qos_want) ?
-		  MTK_VBLANK_CPU_LATENCY_US : PM_QOS_DEFAULT_VALUE;
+	int us = READ_ONCE(rp4_vblank_qos_us);
+	s32 val = (atomic_read(&mtk_vblank_qos_want) &
+		   READ_ONCE(rp4_vblank_qos_crtcs)) && us > 0 ?
+		  us : PM_QOS_DEFAULT_VALUE;
 
 	if (!cpu_latency_qos_request_active(&mtk_vblank_qos))
 		cpu_latency_qos_add_request(&mtk_vblank_qos, val);
@@ -795,9 +810,14 @@ static DECLARE_WORK(mtk_vblank_qos_work, mtk_vblank_qos_work_fn);
 
 static void mtk_vblank_qos_set(struct drm_crtc *crtc, bool on)
 {
-	if (drm_crtc_index(crtc) != 0)
+	unsigned int idx = drm_crtc_index(crtc);
+
+	if (idx >= 32)
 		return;
-	atomic_set(&mtk_vblank_qos_want, on);
+	if (on)
+		atomic_or(BIT(idx), &mtk_vblank_qos_want);
+	else
+		atomic_andnot(BIT(idx), &mtk_vblank_qos_want);
 	schedule_work(&mtk_vblank_qos_work);
 }
 
