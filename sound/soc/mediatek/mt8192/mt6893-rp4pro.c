@@ -360,9 +360,36 @@ static int rp4pro_dptx_codec_init(struct snd_soc_pcm_runtime *rtd)
 	return 0;
 }
 
+/*
+ * Sample formats of the DisplayPort PCM, as ALSA format bits: 0x4 = S16_LE,
+ * 0x40 = S24_LE, 0x400 = S32_LE.  Only S16_LE is proven on the handheld
+ * (image 45); S32_LE played as static there before the HDMI memif change
+ * in the AFE driver, and S24_LE has not been heard.  PipeWire opens the
+ * widest format offered, so only proven formats are offered by default.
+ * Read at every open; the test kit sets 0x444 to try all three.
+ */
+static unsigned int dp_formats = 0x4;
+module_param(dp_formats, uint, 0644);
+MODULE_PARM_DESC(dp_formats,
+		 "DisplayPort PCM formats: 0x4 S16_LE, 0x40 S24_LE, 0x400 S32_LE (default 0x4)");
+
+#define RP4PRO_DP_FORMATS (SNDRV_PCM_FMTBIT_S16_LE | SNDRV_PCM_FMTBIT_S24_LE | \
+			   SNDRV_PCM_FMTBIT_S32_LE)
+
 static int rp4pro_dp_playback_startup(struct snd_pcm_substream *substream)
 {
-	return mtk_soundcard_startup(substream, MTK_CONSTRAINT_HDMIDP);
+	u64 formats = (u64)READ_ONCE(dp_formats) & RP4PRO_DP_FORMATS;
+	int ret;
+
+	ret = mtk_soundcard_startup(substream, MTK_CONSTRAINT_HDMIDP);
+	if (ret)
+		return ret;
+
+	if (!formats)
+		formats = SNDRV_PCM_FMTBIT_S16_LE;
+
+	return snd_pcm_hw_constraint_mask64(substream->runtime,
+					    SNDRV_PCM_HW_PARAM_FORMAT, formats);
 }
 
 static const struct snd_soc_ops rp4pro_dp_playback_ops = {
