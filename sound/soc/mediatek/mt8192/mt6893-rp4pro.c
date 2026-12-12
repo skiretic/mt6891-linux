@@ -362,16 +362,16 @@ static int rp4pro_dptx_codec_init(struct snd_soc_pcm_runtime *rtd)
 
 /*
  * Sample formats of the DisplayPort PCM, as ALSA format bits: 0x4 = S16_LE,
- * 0x40 = S24_LE, 0x400 = S32_LE.  Only S16_LE is proven on the handheld
- * (image 45); S32_LE played as static there before the HDMI memif change
- * in the AFE driver, and S24_LE has not been heard.  PipeWire opens the
- * widest format offered, so only proven formats are offered by default.
- * Read at every open; the test kit sets 0x444 to try all three.
+ * 0x40 = S24_LE, 0x400 = S32_LE.  All three were heard clean on the
+ * handheld with the HDMI memif change in the AFE driver (S32_LE played as
+ * static before it), so all three are offered by default.  PipeWire opens
+ * the widest format offered.  Read at every open; 0x4 restricts the PCM
+ * to S16_LE.
  */
-static unsigned int dp_formats = 0x4;
+static unsigned int dp_formats = 0x444;
 module_param(dp_formats, uint, 0644);
 MODULE_PARM_DESC(dp_formats,
-		 "DisplayPort PCM formats: 0x4 S16_LE, 0x40 S24_LE, 0x400 S32_LE (default 0x4)");
+		 "DisplayPort PCM formats: 0x4 S16_LE, 0x40 S24_LE, 0x400 S32_LE (default 0x444)");
 
 #define RP4PRO_DP_FORMATS (SNDRV_PCM_FMTBIT_S16_LE | SNDRV_PCM_FMTBIT_S24_LE | \
 			   SNDRV_PCM_FMTBIT_S32_LE)
