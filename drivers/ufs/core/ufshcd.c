@@ -253,6 +253,20 @@ static const struct kernel_param_ops wp_state_ops = {
 module_param_cb(wp_state, &wp_state_ops, NULL, 0444);
 MODULE_PARM_DESC(wp_state, "rp4pro RO lock: pending, locked (windows found by GPT name) or refused, with the reason");
 
+/*
+ * rp4pro: power and performance features that conservative_pm may keep
+ * (SCSI_UFS_RP4PRO_WB, SCSI_UFS_RP4PRO_CLKGATE).  Both start off; the
+ * host's wb_on and clkgate_enable sysfs attributes switch them at run
+ * time.  Neither changes what the write guard lets through to user data.
+ */
+static bool rp4_wb;
+module_param(rp4_wb, bool, 0444);
+MODULE_PARM_DESC(rp4_wb, "SCSI_UFS_RP4PRO_WB: WriteBooster wanted (set at probe and after a reset; follows the wb_on sysfs attribute; default: 0)");
+
+static bool rp4_clkgate;
+module_param(rp4_clkgate, bool, 0444);
+MODULE_PARM_DESC(rp4_clkgate, "SCSI_UFS_RP4PRO_CLKGATE: clock gating on at probe (default: 0; clkgate_enable sysfs switches it later)");
+
 /* [lba, lba + nr_blocks - 1] lies wholly inside [first, last] */
 static bool ufshcd_wp_in_range(u64 first, u64 last, u64 lba, u32 nr_blocks)
 {
@@ -368,6 +382,21 @@ static bool ufshcd_wp_scsi_allowed(struct ufs_hba *hba, struct scsi_cmnd *cmd)
 	}
 }
 
+/*
+ * SCSI_UFS_RP4PRO_WB: the two volatile WriteBooster flags the core sets
+ * (ufshcd_wb_toggle, ufshcd_wb_toggle_buf_flush_during_h8).  They pick
+ * the pSLC buffer or TLC for data the host writes anyway, and when the
+ * device moves it; no user data, no descriptor.  fWBBufferFlushEn (0x0f)
+ * is not here: the MediaTek host never sends it
+ * (UFSHCI_QUIRK_SKIP_MANUAL_WB_FLUSH_CTRL).
+ */
+static bool ufshcd_wp_wb_flag(u8 idn)
+{
+	return IS_ENABLED(CONFIG_SCSI_UFS_RP4PRO_WB) &&
+	       (idn == QUERY_FLAG_IDN_WB_EN ||
+		idn == QUERY_FLAG_IDN_WB_BUFF_FLUSH_DURING_HIBERN8);
+}
+
 static bool ufshcd_wp_query_allowed(u8 opcode, u8 idn)
 {
 	if (!wp_guard)
@@ -381,9 +410,11 @@ static bool ufshcd_wp_query_allowed(u8 opcode, u8 idn)
 		return true;
 	case UPIU_QUERY_OPCODE_SET_FLAG:
 		return idn == QUERY_FLAG_IDN_FDEVICEINIT ||
-		       idn == QUERY_FLAG_IDN_BKOPS_EN;
+		       idn == QUERY_FLAG_IDN_BKOPS_EN ||
+		       ufshcd_wp_wb_flag(idn);
 	case UPIU_QUERY_OPCODE_CLEAR_FLAG:
-		return idn == QUERY_FLAG_IDN_BKOPS_EN;
+		return idn == QUERY_FLAG_IDN_BKOPS_EN ||
+		       ufshcd_wp_wb_flag(idn);
 	case UPIU_QUERY_OPCODE_WRITE_ATTR:
 		return idn == QUERY_ATTR_IDN_EE_CONTROL;
 	default:
@@ -633,6 +664,10 @@ static void ufshcd_disable_intr(struct ufs_hba *hba, u32 intrs)
 static void ufshcd_configure_wb(struct ufs_hba *hba)
 {
 	if (!ufshcd_is_wb_allowed(hba))
+		return;
+
+	/* rp4pro: off until asked for (rp4_wb=1 or wb_on sysfs) */
+	if (IS_ENABLED(CONFIG_SCSI_UFS_RP4PRO_WB) && !rp4_wb)
 		return;
 
 	ufshcd_wb_toggle(hba, true);
@@ -6939,6 +6974,21 @@ int ufshcd_wb_toggle(struct ufs_hba *hba, bool enable)
 	dev_dbg(hba->dev, "%s: Write Booster %s\n",
 			__func__, enable ? "enabled" : "disabled");
 
+	/*
+	 * rp4pro: the wb_on sysfs attribute only calls this function, and the
+	 * MediaTek host flushes the buffer only during hibern8, so the flush
+	 * flag follows fWriteBoosterEn; and the wish survives a host reset
+	 * (ufshcd_device_reset clears wb_enabled, probe calls
+	 * ufshcd_configure_wb again).
+	 */
+	if (IS_ENABLED(CONFIG_SCSI_UFS_RP4PRO_WB)) {
+		rp4_wb = enable;
+		ufshcd_wb_toggle_buf_flush_during_h8(hba, enable);
+		dev_info(hba->dev, "rp4pro: WriteBooster %s (LU %u, flush during hibern8 %s)\n",
+			 enable ? "on" : "off", ufshcd_wb_get_query_index(hba),
+			 enable ? "on" : "off");
+	}
+
 	return ret;
 }
 
@@ -11813,17 +11863,32 @@ int ufshcd_init(struct ufs_hba *hba, void __iomem *mmio_base, unsigned int irq)
 	 * change after the first one and no device flag is touched for them.
 	 */
 	if (conservative_pm) {
-		hba->caps &= ~(UFSHCD_CAP_CLK_GATING |
-			       UFSHCD_CAP_HIBERN8_WITH_CLK_GATING |
-			       UFSHCD_CAP_CLK_SCALING |
-			       UFSHCD_CAP_AUTO_BKOPS_SUSPEND |
-			       UFSHCD_CAP_RPM_AUTOSUSPEND |
-			       UFSHCD_CAP_WB_EN |
-			       UFSHCD_CAP_WB_WITH_CLK_SCALING |
-			       UFSHCD_CAP_CRYPTO |
-			       UFSHCD_CAP_AGGR_POWER_COLLAPSE |
-			       UFSHCD_CAP_DEEPSLEEP |
-			       UFSHCD_CAP_TEMP_NOTIF);
+		u32 keep = 0;
+
+		/*
+		 * rp4pro: features that only change power or where the device
+		 * places data, never what the write guard lets through.  Gating
+		 * only together with hibern8: without it MediaTek's
+		 * setup_clocks would leave the link active with the clocks off.
+		 */
+		if (IS_ENABLED(CONFIG_SCSI_UFS_RP4PRO_WB))
+			keep |= UFSHCD_CAP_WB_EN;
+		if (IS_ENABLED(CONFIG_SCSI_UFS_RP4PRO_CLKGATE) &&
+		    (hba->caps & UFSHCD_CAP_HIBERN8_WITH_CLK_GATING))
+			keep |= UFSHCD_CAP_CLK_GATING |
+				UFSHCD_CAP_HIBERN8_WITH_CLK_GATING;
+
+		hba->caps &= ~((UFSHCD_CAP_CLK_GATING |
+				UFSHCD_CAP_HIBERN8_WITH_CLK_GATING |
+				UFSHCD_CAP_CLK_SCALING |
+				UFSHCD_CAP_AUTO_BKOPS_SUSPEND |
+				UFSHCD_CAP_RPM_AUTOSUSPEND |
+				UFSHCD_CAP_WB_EN |
+				UFSHCD_CAP_WB_WITH_CLK_SCALING |
+				UFSHCD_CAP_CRYPTO |
+				UFSHCD_CAP_AGGR_POWER_COLLAPSE |
+				UFSHCD_CAP_DEEPSLEEP |
+				UFSHCD_CAP_TEMP_NOTIF) & ~keep);
 		hba->quirks |= UFSHCD_QUIRK_BROKEN_AUTO_HIBERN8;
 		hba->ahit = 0;
 	}
@@ -11917,6 +11982,22 @@ int ufshcd_init(struct ufs_hba *hba, void __iomem *mmio_base, unsigned int irq)
 	init_rwsem(&hba->clk_scaling_lock);
 
 	ufshcd_init_clk_gating(hba);
+
+	/*
+	 * rp4pro: gating starts off unless rp4_clkgate=1; the same state the
+	 * clkgate_enable sysfs attribute leaves after "0", so "1" there
+	 * starts it later.
+	 */
+	if (IS_ENABLED(CONFIG_SCSI_UFS_RP4PRO_CLKGATE) &&
+	    hba->clk_gating.is_initialized) {
+		if (!rp4_clkgate) {
+			guard(spinlock_irqsave)(&hba->clk_gating.lock);
+			hba->clk_gating.active_reqs++;
+			hba->clk_gating.is_enabled = false;
+		}
+		dev_info(hba->dev, "rp4pro: clock gating with hibern8 available, %s at boot (clkgate_enable)\n",
+			 rp4_clkgate ? "on" : "off");
+	}
 
 	/* Released by ufshcd_async_scan(), or by out_release on failure. */
 	ufshcd_hold(hba);

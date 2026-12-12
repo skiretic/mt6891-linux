@@ -96,6 +96,44 @@ config SCSI_UFS_RP4PRO_SLEEP
 	  (conservative_pm).
 	  If unsure, say N.
 
+config SCSI_UFS_RP4PRO_WB
+	bool "Retroid Pocket 4 Pro: allow WriteBooster with the RO lock"
+	depends on SCSI_UFS_RP4PRO_RO_LOCK
+	help
+	  Device bring-up (not for upstream).  conservative_pm keeps the
+	  WriteBooster capability, and the write guard's query allowlist
+	  takes SET FLAG / CLEAR FLAG of exactly two volatile flags:
+	  fWriteBoosterEn (0x0e) and fWriteBoosterBufferFlushDuringHibernate
+	  (0x10).  They select where the device puts data the host already
+	  writes (pSLC buffer or TLC) and when it moves it; they store no
+	  user data and change no descriptor.  Every other flag, attribute
+	  or descriptor write, and every SCSI write outside the windows,
+	  stays refused.  fWriteBoosterBufferFlushEn stays refused: the
+	  MediaTek host sets UFSHCI_QUIRK_SKIP_MANUAL_WB_FLUSH_CTRL and never
+	  sends it.
+	  WriteBooster stays off at boot unless ufshcd_core.rp4_wb=1; turn
+	  it on or off at run time with the host's wb_on sysfs attribute
+	  (flush during hibern8 follows it).
+	  If unsure, say N.
+
+config SCSI_UFS_RP4PRO_CLKGATE
+	bool "Retroid Pocket 4 Pro: allow clock gating with the RO lock"
+	depends on SCSI_UFS_RP4PRO_RO_LOCK
+	help
+	  Device bring-up (not for upstream).  conservative_pm keeps clock
+	  gating with hibern8 (UFSHCD_CAP_CLK_GATING and
+	  UFSHCD_CAP_HIBERN8_WITH_CLK_GATING; the MediaTek host sets the
+	  latter when the DT has mediatek,ufs-disable-ah8).  After
+	  clkgate_delay_ms of idle the host puts the link in hibern8 (a
+	  UniPro command, not a device command) and gates its clocks, the
+	  reference clock and the M-PHY; the next command ungates them.
+	  The write guard sits in queuecommand and in the query path and
+	  sees every command whatever the link state.  Gating stays off at
+	  boot unless ufshcd_core.rp4_clkgate=1; turn it on or off at run
+	  time with the host's clkgate_enable sysfs attribute.  Clock
+	  scaling, auto-hibern8 and runtime PM stay off.
+	  If unsure, say N.
+
 config SCSI_UFS_CRYPTO
 	bool "UFS Crypto Engine Support"
 	depends on BLK_INLINE_ENCRYPTION
