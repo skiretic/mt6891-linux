@@ -39,6 +39,7 @@
 #include "ufs-fault-injection.h"
 #include "ufs_bsg.h"
 #include "ufshcd-crypto.h"
+#include "ufshcd-rp4pro-gpt.h"
 #include <linux/unaligned.h>
 
 #define CREATE_TRACE_POINTS
@@ -215,6 +216,43 @@ static bool remove_powerdown = true;
 module_param(remove_powerdown, bool, 0644);
 MODULE_PARM_DESC(remove_powerdown, "rp4pro: on unbind/rmmod put the device in PowerDown (SSU) and the link off before the host lets go (default: 1)");
 
+/*
+ * rp4pro: with the RO lock the windows are not compiled in.  They are the
+ * GPT partitions named userdata (window 1) and boot_a (window 2; window 1 when
+ * userdata is not configured), found on the first enabled, non-boot LU whose
+ * GPT names them, when that LU is configured (ufshcd_sdev_configure: after
+ * INQUIRY, before sd attaches, so MODE SENSE already reports the result).
+ * They are set once and can only be withdrawn afterwards, never moved or
+ * widened; until then, and on any doubt, wp_lun stays -1 = no write at all.
+ * wp_lun is published last (release) and read first (acquire).
+ */
+static char rp4_win_text[192] = "pending: no LU with a GPT naming the windows seen yet";
+static const char *rp4_win_names[RP4_GPT_MAX_NAMES];
+#ifdef CONFIG_SCSI_UFS_RP4PRO_GPT_WINDOWS
+enum { RP4_WIN_PENDING, RP4_WIN_LOCKED, RP4_WIN_REFUSED };
+static int rp4_win_state = RP4_WIN_PENDING;
+static u32 rp4_win_scanned;
+static int rp4_win_lun = -1;
+static DEFINE_MUTEX(rp4_win_lock);
+#endif
+
+static int wp_state_get(char *buffer, const struct kernel_param *kp)
+{
+	return sysfs_emit(buffer, "%s\n", rp4_win_text);
+}
+
+static int wp_state_set(const char *val, const struct kernel_param *kp)
+{
+	return -EPERM;
+}
+
+static const struct kernel_param_ops wp_state_ops = {
+	.set = wp_state_set,
+	.get = wp_state_get,
+};
+module_param_cb(wp_state, &wp_state_ops, NULL, 0444);
+MODULE_PARM_DESC(wp_state, "rp4pro RO lock: pending, locked (windows found by GPT name) or refused, with the reason");
+
 /* [lba, lba + nr_blocks - 1] lies wholly inside [first, last] */
 static bool ufshcd_wp_in_range(u64 first, u64 last, u64 lba, u32 nr_blocks)
 {
@@ -229,8 +267,9 @@ static bool ufshcd_wp_lba_ok(struct ufs_hba *hba, struct scsi_cmnd *cmd,
 			     u64 lba, u32 nr_blocks)
 {
 	u64 lun = cmd->device->lun;
+	int wlun = smp_load_acquire(&wp_lun);
 
-	if (wp_lun < 0 || lun != (u64)wp_lun || lun >= 32)
+	if (wlun < 0 || lun != (u64)wlun || lun >= 32)
 		return false;
 	if (!(hba->wp_lu_ok & BIT(lun)))
 		return false;
@@ -241,7 +280,9 @@ static bool ufshcd_wp_lba_ok(struct ufs_hba *hba, struct scsi_cmnd *cmd,
 /* The one LU that has a data write window (stage 2); none by default. */
 static bool ufshcd_wp_lun_writable(struct ufs_hba *hba, u64 lun)
 {
-	return wp_lun >= 0 && lun == (u64)wp_lun && lun < 32 &&
+	int wlun = smp_load_acquire(&wp_lun);
+
+	return wlun >= 0 && lun == (u64)wlun && lun < 32 &&
 	       (hba->wp_lu_ok & BIT(lun)) &&
 	       ((wp_last_lba && wp_last_lba >= wp_first_lba) ||
 		(wp2_last_lba && wp2_last_lba >= wp2_first_lba));
@@ -5907,6 +5948,156 @@ static int ufshcd_change_queue_depth(struct scsi_device *sdev, int depth)
 	return scsi_change_queue_depth(sdev, min(depth, sdev->host->can_queue));
 }
 
+#ifdef CONFIG_SCSI_UFS_RP4PRO_GPT_WINDOWS
+/* a data-in command on @sdev; 0 or -EIO */
+static int ufshcd_rp4_scsi_in(struct scsi_device *sdev, const u8 *cdb,
+			      void *buf, unsigned int len)
+{
+	struct scsi_failure failure_defs[] = {
+		{
+			.sense = UNIT_ATTENTION,
+			.asc = SCMD_FAILURE_ASC_ANY,
+			.ascq = SCMD_FAILURE_ASCQ_ANY,
+			.allowed = 5,
+			.result = SAM_STAT_CHECK_CONDITION,
+		},
+		{}
+	};
+	struct scsi_failures failures = {
+		.failure_definitions = failure_defs,
+	};
+	const struct scsi_exec_args exec_args = {
+		.failures = &failures,
+	};
+
+	return scsi_execute_cmd(sdev, cdb, REQ_OP_DRV_IN, buf, len, 10 * HZ, 3,
+				&exec_args) ? -EIO : 0;
+}
+
+struct ufshcd_rp4_ctx {
+	struct scsi_device *sdev;
+	u32 block_size;
+};
+
+static int ufshcd_rp4_read(void *ctx, u64 lba, u32 count, void *buf)
+{
+	struct ufshcd_rp4_ctx *c = ctx;
+	u8 cdb[16] = { READ_16 };
+
+	put_unaligned_be64(lba, &cdb[2]);
+	put_unaligned_be32(count, &cdb[10]);
+	return ufshcd_rp4_scsi_in(c->sdev, cdb, buf, count * c->block_size);
+}
+
+static void ufshcd_rp4_revoke(int lun, const char *why)
+{
+	smp_store_release(&wp_lun, -1);
+	wp_first_lba = 0;
+	wp_last_lba = 0;
+	wp2_first_lba = 0;
+	wp2_last_lba = 0;
+	rp4_win_state = RP4_WIN_REFUSED;
+	snprintf(rp4_win_text, sizeof(rp4_win_text), "refused: LUN %d: %s", lun, why);
+	pr_err("ufshcd_core: rp4pro ro lock: %s; NO write window, all writes refused\n",
+	       rp4_win_text);
+}
+
+/*
+ * Called for every LU as it is configured.  Reads that LU's GPT (primary and
+ * backup) and opens the windows the first time an LU names them; a second
+ * LU naming them, or any LU with an inconsistent or unreadable GPT, withdraws
+ * them for good.  Only reads are sent (READ CAPACITY(16), READ(16)).
+ */
+static void ufshcd_rp4_find_windows(struct ufs_hba *hba, struct scsi_device *sdev)
+{
+	struct rp4_gpt_win win[RP4_GPT_MAX_NAMES] = {};
+	struct ufshcd_rp4_ctx ctx = { .sdev = sdev };
+	struct rp4_gpt_io io = { .read = ufshcd_rp4_read, .ctx = &ctx };
+	u8 cdb[16] = { SERVICE_ACTION_IN_16, SAI_READ_CAPACITY_16 };
+	enum rp4_gpt_result r;
+	u64 lun = sdev->lun;
+	char why[128];
+	u8 *cap;
+
+	if (!rp4_win_names[0] || lun >= 32 || !(hba->wp_lu_ok & BIT(lun)))
+		return;
+
+	mutex_lock(&rp4_win_lock);
+	if (rp4_win_scanned & BIT(lun) || rp4_win_state == RP4_WIN_REFUSED)
+		goto out;
+	rp4_win_scanned |= BIT(lun);
+
+	cap = kzalloc(32, GFP_KERNEL);
+	if (!cap) {
+		ufshcd_rp4_revoke((int)lun, "out of memory");
+		goto out;
+	}
+	put_unaligned_be32(32, &cdb[10]);
+	if (ufshcd_rp4_scsi_in(sdev, cdb, cap, 32)) {
+		kfree(cap);
+		ufshcd_rp4_revoke((int)lun, "READ CAPACITY(16) failed");
+		goto out;
+	}
+	io.nr_blocks = get_unaligned_be64(&cap[0]) + 1;
+	io.block_size = ctx.block_size = get_unaligned_be32(&cap[8]);
+	kfree(cap);
+
+	r = rp4_gpt_find(&io, rp4_win_names, win, why, sizeof(why));
+	switch (r) {
+	case RP4_GPT_NO_GPT:
+	case RP4_GPT_NO_NAMES:
+		dev_info(hba->dev, "rp4pro ro lock: LUN %llu (%llu blocks of %u B): %s, no window here\n",
+			 lun, io.nr_blocks, io.block_size, why);
+		break;
+	case RP4_GPT_BAD:
+	case RP4_GPT_IO:
+		ufshcd_rp4_revoke((int)lun, why);
+		break;
+	case RP4_GPT_FOUND:
+		if (rp4_win_state == RP4_WIN_LOCKED) {
+			snprintf(why, sizeof(why), "the windows' names are on LUN %d too",
+				 rp4_win_lun);
+			ufshcd_rp4_revoke((int)lun, why);
+			break;
+		}
+		wp_first_lba = rp4_win_names[0] ? win[0].first : 0;
+		wp_last_lba = rp4_win_names[0] ? win[0].last : 0;
+		wp2_first_lba = rp4_win_names[1] ? win[1].first : 0;
+		wp2_last_lba = rp4_win_names[1] ? win[1].last : 0;
+		rp4_win_lun = lun;
+		rp4_win_state = RP4_WIN_LOCKED;
+		if (rp4_win_names[1])
+			snprintf(rp4_win_text, sizeof(rp4_win_text),
+				 "locked: LUN %d %s %llu..%llu %s %llu..%llu",
+				 rp4_win_lun, rp4_win_names[0], wp_first_lba,
+				 wp_last_lba, rp4_win_names[1], wp2_first_lba,
+				 wp2_last_lba);
+		else
+			snprintf(rp4_win_text, sizeof(rp4_win_text),
+				 "locked: LUN %d %s %llu..%llu", rp4_win_lun,
+				 rp4_win_names[0], wp_first_lba, wp_last_lba);
+		/* windows first, then the LU that makes them live */
+		smp_store_release(&wp_lun, rp4_win_lun);
+		if (rp4_win_names[1])
+			dev_info(hba->dev, "rp4pro ro lock: write guard locked on, TWO write windows by GPT name: LUN %d LBA %llu..%llu (%s) and LBA %llu..%llu (%s), a write must lie wholly inside one, all else refused (%llu blocks of %u B)\n",
+				 rp4_win_lun, wp_first_lba, wp_last_lba,
+				 rp4_win_names[0], wp2_first_lba, wp2_last_lba,
+				 rp4_win_names[1], io.nr_blocks, io.block_size);
+		else
+			dev_info(hba->dev, "rp4pro ro lock: write guard locked on, ONE write window by GPT name: LUN %d LBA %llu..%llu (%s), all else refused (%llu blocks of %u B)\n",
+				 rp4_win_lun, wp_first_lba, wp_last_lba,
+				 rp4_win_names[0], io.nr_blocks, io.block_size);
+		break;
+	}
+out:
+	mutex_unlock(&rp4_win_lock);
+}
+#else
+static void ufshcd_rp4_find_windows(struct ufs_hba *hba, struct scsi_device *sdev)
+{
+}
+#endif
+
 /**
  * ufshcd_sdev_configure - adjust SCSI device configurations
  * @sdev: pointer to SCSI device
@@ -5941,6 +6132,8 @@ static int ufshcd_sdev_configure(struct scsi_device *sdev,
 		hba->vops->config_scsi_dev(sdev);
 
 	ufshcd_crypto_register(hba, q);
+
+	ufshcd_rp4_find_windows(hba, sdev);
 
 	return 0;
 }
@@ -12053,37 +12246,23 @@ static int __init ufshcd_core_init(void)
 		wp2_first_lba = 0;
 		wp2_last_lba = 0;
 		/*
-		 * Fixed windows on the user-data LU (LUN 2, 4096-byte LBAs),
-		 * from the GPT dump fw167/gpt.bin, the mtkclient logs and the
-		 * mainline read (512-byte units: sdc30 start 1386496 size
-		 * 131072, sdc58 start 15417344 size 234438592):
-		 *  boot_a   (entry 30) 173312..189695: lk_a ends at 173311,
-		 *           vendor_boot_a starts at 189696.
-		 *  userdata (entry 58) 1927168..31231991: super ends at
-		 *           1927167, mrdump starts at 31231992.
+		 * No compiled LBAs: the windows are the GPT partitions of these
+		 * names on the user-data LU, found when that LU is configured
+		 * (ufshcd_rp4_find_windows); until then nothing is writable.
 		 */
 		if (IS_ENABLED(CONFIG_SCSI_UFS_RP4PRO_USERDATA_WINDOW)) {
-			wp_lun = 2;
-			wp_first_lba = 1927168;
-			wp_last_lba = 31231991;
-			if (IS_ENABLED(CONFIG_SCSI_UFS_RP4PRO_BOOTA_WINDOW)) {
-				wp2_first_lba = 173312;
-				wp2_last_lba = 189695;
-				pr_info("ufshcd_core: rp4pro ro lock: write guard locked on, TWO write windows: LUN %d LBA %llu..%llu (userdata) and LBA %llu..%llu (boot_a), a write must lie wholly inside one, all else refused\n",
-					wp_lun, wp_first_lba, wp_last_lba,
-					wp2_first_lba, wp2_last_lba);
-			} else {
-				pr_info("ufshcd_core: rp4pro ro lock: write guard locked on, ONE write window: LUN %d LBA %llu..%llu (userdata), all else refused\n",
-					wp_lun, wp_first_lba, wp_last_lba);
-			}
+			rp4_win_names[0] = "userdata";
+			if (IS_ENABLED(CONFIG_SCSI_UFS_RP4PRO_BOOTA_WINDOW))
+				rp4_win_names[1] = "boot_a";
 		} else if (IS_ENABLED(CONFIG_SCSI_UFS_RP4PRO_BOOTA_WINDOW)) {
-			/* ROCKNIX kernel updates only: boot_a, nothing else */
-			wp_lun = 2;
-			wp_first_lba = 173312;
-			wp_last_lba = 189695;
-			pr_info("ufshcd_core: rp4pro ro lock: write guard locked on, ONE write window: LUN %d LBA %llu..%llu (boot_a), all else refused\n",
-				wp_lun, wp_first_lba, wp_last_lba);
+			rp4_win_names[0] = "boot_a";
+		}
+		if (rp4_win_names[0]) {
+			pr_info("ufshcd_core: rp4pro ro lock: write guard locked on, write windows by GPT name: %s%s%s, none open until the LU holding them is read\n",
+				rp4_win_names[0], rp4_win_names[1] ? " + " : "",
+				rp4_win_names[1] ? rp4_win_names[1] : "");
 		} else {
+			snprintf(rp4_win_text, sizeof(rp4_win_text), "locked: no write window");
 			pr_info("ufshcd_core: rp4pro ro lock: write guard locked on, no write window\n");
 		}
 	}

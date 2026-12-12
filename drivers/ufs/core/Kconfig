@@ -38,39 +38,44 @@ config SCSI_UFS_RP4PRO_RO_LOCK
 	  If unsure, say N.
 
 config SCSI_UFS_RP4PRO_BOOTA_WINDOW
-	bool "Retroid Pocket 4 Pro: one compiled-in write window on boot_a"
+	bool "Retroid Pocket 4 Pro: write window on the GPT partition boot_a"
 	depends on SCSI_UFS_RP4PRO_RO_LOCK
 	help
-	  ROCKNIX kernel-update image only (not for upstream).  The RO lock
-	  then sets the write window to fixed constants in ufshcd.c instead
-	  of none: LUN 2 (the user-data LU), 4096-byte LBAs 173312..189695
-	  = GPT partition boot_a (16384 blocks, 64 MiB), so the ROCKNIX
-	  initramfs can write a new boot image there during an update.
-	  Command line and modprobe options still cannot change it.
-	  WRITE(10)/WRITE(16) wholly inside that range and SYNCHRONIZE CACHE
-	  on that LU pass; every other LBA (lk_a ends at 173311,
-	  vendor_boot_a starts at 189696), LU, opcode and query or
-	  descriptor write stays refused.
+	  ROCKNIX kernel-update image (not for upstream).  The RO lock opens
+	  one write window on the GPT partition named boot_a, so the ROCKNIX
+	  initramfs can write a new boot image there during an update.  The
+	  window is not compiled in: it is found by name in the GPT of the
+	  first enabled, non-boot LU that holds it, read when that LU is
+	  configured (primary and backup GPT must be valid and agree, the
+	  name must appear exactly once and the range overlap no other
+	  entry; otherwise no window opens).  Set once per boot; command line
+	  and modprobe options cannot change it; ufshcd_core.wp_state says
+	  what was found.  WRITE(10)/WRITE(16) wholly inside it and
+	  SYNCHRONIZE CACHE on that LU pass; every other LBA, LU, opcode and
+	  query or descriptor write stays refused.
 	  With SCSI_UFS_RP4PRO_USERDATA_WINDOW as well, boot_a becomes the
 	  second of two windows (wp2_first_lba/wp2_last_lba).
 	  If unsure, say N.
 
 config SCSI_UFS_RP4PRO_USERDATA_WINDOW
-	bool "Retroid Pocket 4 Pro: compiled-in write window on userdata"
+	bool "Retroid Pocket 4 Pro: write window on the GPT partition userdata"
 	depends on SCSI_UFS_RP4PRO_RO_LOCK
 	help
 	  ROCKNIX installed on the internal UFS (not for upstream).  The RO
-	  lock sets the write window to the GPT partition userdata on the
-	  user-data LU: LUN 2, 4096-byte LBAs 1927168..31231991 (super ends
-	  at 1927167, mrdump starts at 31231992).  With
-	  SCSI_UFS_RP4PRO_BOOTA_WINDOW too there are two windows on LUN 2,
-	  userdata (wp_first_lba..wp_last_lba) and boot_a
-	  (wp2_first_lba..wp2_last_lba); a WRITE(10)/WRITE(16) must lie
-	  wholly inside one of them, so one that crosses a window edge is
-	  refused.  Command line and modprobe options cannot change them.
-	  Every other LBA, LU, opcode (UNMAP, WRITE SAME, ...) and query or
-	  descriptor write stays refused.
+	  lock opens a write window on the GPT partition named userdata,
+	  found by name as described for SCSI_UFS_RP4PRO_BOOTA_WINDOW (no
+	  compiled LBAs, so any unit of the same model works whatever its
+	  size).  With SCSI_UFS_RP4PRO_BOOTA_WINDOW too there are two windows
+	  on that LU, userdata (wp_first_lba..wp_last_lba) and boot_a
+	  (wp2_first_lba..wp2_last_lba), both required; a WRITE(10)/WRITE(16)
+	  must lie wholly inside one of them, so one that crosses a window
+	  edge is refused.  Every other LBA, LU, opcode (UNMAP, WRITE SAME,
+	  ...) and query or descriptor write stays refused.
 	  If unsure, say N.
+
+config SCSI_UFS_RP4PRO_GPT_WINDOWS
+	def_bool SCSI_UFS_RP4PRO_BOOTA_WINDOW || SCSI_UFS_RP4PRO_USERDATA_WINDOW
+	select CRC32
 
 config SCSI_UFS_RP4PRO_SLEEP
 	bool "Retroid Pocket 4 Pro: allow system suspend with the RO lock"
