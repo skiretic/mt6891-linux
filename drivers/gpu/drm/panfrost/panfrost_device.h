@@ -231,6 +231,10 @@ struct panfrost_file_priv {
 	struct panfrost_mmu *mmu;
 
 	struct panfrost_engine_usage engine_usage;
+
+	/* rp4pro (RP4-59): this file has submitted a job with a SKIP_CACHE
+	 * bit; from then on its jobs run without flush reduction. */
+	bool rp4_skip_cache_used;
 };
 
 static inline bool panfrost_high_prio_allowed(struct drm_file *file)

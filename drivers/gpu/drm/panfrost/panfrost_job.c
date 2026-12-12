@@ -509,7 +509,8 @@ static int panfrost_job_hw_submit(struct panfrost_job *job, int js)
 	else
 		WRITE_ONCE(pfdev->l2_dirty, true);
 
-	if (panfrost_has_hw_feature(pfdev, HW_FEATURE_FLUSH_REDUCTION))
+	if (panfrost_has_hw_feature(pfdev, HW_FEATURE_FLUSH_REDUCTION) &&
+	    !job->rp4_no_flush_reduction)
 		cfg |= JS_CONFIG_ENABLE_FLUSH_REDUCTION;
 
 	if (panfrost_has_hw_issue(pfdev, HW_ISSUE_10649))

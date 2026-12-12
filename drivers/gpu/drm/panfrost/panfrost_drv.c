@@ -347,6 +347,17 @@ static int panfrost_ioctl_submit(struct drm_device *dev, void *data,
 	job->jc = args->jc;
 	job->requirements = args->requirements;
 	job->flush_id = panfrost_gpu_get_latest_flush_id(pfdev);
+	/* rp4pro (RP4-59): flush reduction lets the hardware leave out a job's
+	 * start flush when any flush happened after the job was submitted.
+	 * That assumes every earlier job cleaned the caches at its end; once
+	 * a file skips end flushes, a later job of that file could start
+	 * with texture/load-store lines another of its jobs made stale after
+	 * that flush.  Sticky per file, set before its first such job can
+	 * reach the hardware; other files keep the optimisation. */
+	if (args->requirements & (PANFROST_JD_REQ_RP4PRO_SKIP_CACHE_START |
+				  PANFROST_JD_REQ_RP4PRO_SKIP_CACHE_END))
+		WRITE_ONCE(file_priv->rp4_skip_cache_used, true);
+	job->rp4_no_flush_reduction = READ_ONCE(file_priv->rp4_skip_cache_used);
 	job->mmu = file_priv->mmu;
 	job->ctx = panfrost_jm_ctx_get(jm_ctx);
 	job->engine_usage = &file_priv->engine_usage;

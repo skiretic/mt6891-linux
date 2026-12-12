@@ -26,6 +26,8 @@ struct panfrost_job {
 	__u64 jc;
 	__u32 requirements;
 	__u32 flush_id;
+	/* rp4pro (RP4-59): no JS_CONFIG_ENABLE_FLUSH_REDUCTION for this job */
+	bool rp4_no_flush_reduction;
 
 	struct panfrost_gem_mapping **mappings;
 	struct drm_gem_object **bos;
