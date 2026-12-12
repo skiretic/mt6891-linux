@@ -15,6 +15,7 @@
 #include <linux/of_reserved_mem.h>
 #include <linux/pm_runtime.h>
 #include <linux/reset.h>
+#include <sound/pcm_params.h>
 #include <sound/soc.h>
 
 #include "../common/mtk-afe-fe-dai.h"
@@ -57,6 +58,64 @@ static int mt8192_get_dai_fs(struct mtk_base_afe *afe,
 {
 	return mt8192_rate_transform(afe->dev, rate, dai_id);
 }
+
+/*
+ * MT6893: the HDMI memif feeds only the DisplayPort encoder (TDM_DPTX back
+ * end), which takes 16 or 24 bits per sample: AFE_DPTX_CON has a 16-bit and
+ * a 24-bit mode and nothing wider.  With memif_32bit_supported,
+ * mtk_memif_set_format() puts an S32_LE stream in the memif's 32-bit mode
+ * (HD_MODE 2), and that plays as static on the monitor while S16_LE
+ * (HD_MODE 0) is clean, with every other register of the chain the same
+ * for S24_LE and S32_LE.  The stock firmware never used HD_MODE 2 here:
+ * its HAL plays S24_LE (HD_MODE 1).  Run S32_LE in the 24-bit mode with
+ * MSB alignment instead (HD_MODE 1 + HALIGN 1, the upper 24 bits of each
+ * 32-bit word), which is how mtk_memif_set_format() handles S32_LE on the
+ * SoCs without a 32-bit memif mode.
+ *
+ * dptx_s32_hd2 = Y gives the old behaviour back, for an A/B test only.
+ */
+static bool dptx_s32_hd2;
+module_param(dptx_s32_hd2, bool, 0644);
+MODULE_PARM_DESC(dptx_s32_hd2,
+		 "MT6893 test aid: play S32_LE on the HDMI memif in its 32-bit mode (static on DisplayPort)");
+
+static int mt8192_hdmi_fe_hw_params(struct snd_pcm_substream *substream,
+				    struct snd_pcm_hw_params *params,
+				    struct snd_soc_dai *dai)
+{
+	struct mtk_base_afe *afe = snd_soc_dai_get_drvdata(dai);
+	int ret;
+
+	ret = mtk_afe_fe_hw_params(substream, params, dai);
+	if (ret)
+		return ret;
+
+	if (params_format(params) != SNDRV_PCM_FORMAT_S32_LE ||
+	    !of_device_is_compatible(afe->dev->of_node, "mediatek,mt6893-audio"))
+		return 0;
+
+	if (READ_ONCE(dptx_s32_hd2)) {
+		dev_info(afe->dev, "HDMI memif: S32_LE in 32-bit mode (dptx_s32_hd2)\n");
+		return 0;
+	}
+
+	dev_dbg(afe->dev, "HDMI memif: S32_LE as 24-bit, MSB aligned\n");
+	return regmap_update_bits(afe->regmap, AFE_HDMI_OUT_CON0,
+				  HDMI_OUT_HD_MODE_MASK_SFT |
+				  HDMI_OUT_HALIGN_MASK_SFT,
+				  0x1 << HDMI_OUT_HD_MODE_SFT |
+				  0x1 << HDMI_OUT_HALIGN_SFT);
+}
+
+/* mtk_afe_fe_ops with the hw_params above */
+static const struct snd_soc_dai_ops mt8192_hdmi_fe_ops = {
+	.startup	= mtk_afe_fe_startup,
+	.shutdown	= mtk_afe_fe_shutdown,
+	.hw_params	= mt8192_hdmi_fe_hw_params,
+	.hw_free	= mtk_afe_fe_hw_free,
+	.prepare	= mtk_afe_fe_prepare,
+	.trigger	= mtk_afe_fe_trigger,
+};
 
 static int mt8192_irq_fs(struct snd_pcm_substream *substream, unsigned int rate)
 {
@@ -357,7 +416,7 @@ static struct snd_soc_dai_driver mt8192_memif_dai_driver[] = {
 			.rates = MTK_PCM_RATES,
 			.formats = MTK_PCM_FORMATS,
 		},
-		.ops = &mtk_afe_fe_ops,
+		.ops = &mt8192_hdmi_fe_ops,
 	},
 };
 
