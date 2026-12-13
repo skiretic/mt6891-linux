@@ -211,6 +211,10 @@ static bool conservative_pm = true;
 module_param(conservative_pm, bool, 0444);
 MODULE_PARM_DESC(conservative_pm, "No clock gating/scaling, runtime autosuspend, auto-hibern8, WriteBooster or crypto (default: 1)");
 
+static bool remove_powerdown = true;
+module_param(remove_powerdown, bool, 0644);
+MODULE_PARM_DESC(remove_powerdown, "rp4pro: on unbind/rmmod put the device in PowerDown (SSU) and the link off before the host lets go (default: 1)");
+
 /* [lba, lba + nr_blocks - 1] lies wholly inside [first, last] */
 static bool ufshcd_wp_in_range(u64 first, u64 last, u64 lba, u32 nr_blocks)
 {
@@ -11257,6 +11261,55 @@ static void ufshcd_wl_shutdown(struct scsi_device *sdev)
 	hba->is_powered = false;
 }
 
+/*
+ * rp4pro (RP4-56): the handheld binds the UFS driver only at boot (firmware
+ * import, boot_a window) and then unbinds it (rmmod) for the rest of the
+ * session.  ufshcd_remove() used to stop the host with the device active
+ * and the link up, so ufshcd_hba_exit() could not gate the MediaTek ref
+ * clock / M-PHY ("Clock is not turned off") and nothing idled the drive.
+ * Do what ufshcd_wl_shutdown() does at power-off: offline the LUNs, START
+ * STOP UNIT to PowerDown through the device W-LUN (SSU is not a write; the
+ * write guard already allows it), then link off (hibern8 + host stop).
+ * ufshcd_hba_exit() then finds the link off and gates the clocks and the
+ * rails.  A later probe resets the device (ufshcd_device_reset() in
+ * ufshcd_init()), and the bootloader resets it at every boot.
+ */
+static void ufshcd_rp4_remove_powerdown(struct ufs_hba *hba)
+{
+	struct scsi_device *sdev;
+	int ssu, link;
+
+	if (!remove_powerdown || !hba->ufs_device_wlun || !hba->is_powered)
+		return;
+	if (!ufshcd_is_ufs_dev_active(hba) || !ufshcd_is_link_active(hba)) {
+		dev_info(hba->dev, "rp4pro remove: device/link not active (dev %d, link %d), left as is\n",
+			 hba->curr_dev_pwr_mode, hba->uic_link_state);
+		return;
+	}
+
+	down(&hba->host_sem);
+	hba->shutting_down = true;	/* no error handling from here on */
+	up(&hba->host_sem);
+
+	shost_for_each_device(sdev, hba->host) {
+		if (sdev == hba->ufs_device_wlun)
+			continue;
+		mutex_lock(&sdev->state_mutex);
+		scsi_device_set_state(sdev, SDEV_OFFLINE);
+		mutex_unlock(&sdev->state_mutex);
+	}
+
+	ufshcd_hold(hba);
+	ufshcd_disable_auto_bkops(hba);
+	ssu = ufshcd_set_dev_pwr_mode(hba, UFS_POWERDOWN_PWR_MODE);
+	link = ssu ? -EAGAIN :
+	       ufshcd_link_state_transition(hba, UIC_LINK_OFF_STATE, false);
+	ufshcd_release(hba);
+
+	dev_info(hba->dev, "rp4pro remove: SSU PowerDown %d, link off %d (dev pwr %d, link %d)\n",
+		 ssu, link, hba->curr_dev_pwr_mode, hba->uic_link_state);
+}
+
 /**
  * ufshcd_remove - de-allocate SCSI host and host memory space
  *		data structure memory
@@ -11272,6 +11325,7 @@ void ufshcd_remove(struct ufs_hba *hba)
 	ufs_rpmb_remove(hba);
 	ufs_sysfs_remove_nodes(hba->dev);
 	cancel_delayed_work_sync(&hba->ufs_rtc_update_work);
+	ufshcd_rp4_remove_powerdown(hba);
 	blk_mq_destroy_queue(hba->tmf_queue);
 	blk_put_queue(hba->tmf_queue);
 	blk_mq_free_tag_set(&hba->tmf_tag_set);

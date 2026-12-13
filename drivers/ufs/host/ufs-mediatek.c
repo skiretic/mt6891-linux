@@ -9,6 +9,7 @@
 #include <linux/arm-smccc.h>
 #include <linux/bitfield.h>
 #include <linux/clk.h>
+#include <linux/clk-provider.h>
 #include <linux/delay.h>
 #include <linux/module.h>
 #include <linux/of.h>
@@ -2496,9 +2497,30 @@ static void ufs_mtk_remove(struct platform_device *pdev)
 	struct ufs_hba *hba = platform_get_drvdata(pdev);
 	struct ufs_vreg_info *info = &hba->vreg_info;
 	struct ufs_vreg *vregs[] = { info->vcc, info->vccq, info->vccq2 };
-	int i;
+	struct ufs_mtk_host *host = ufshcd_get_variant(hba);
+	struct ufs_clk_info *clki;
+	struct clk *clks[16];
+	const char *names[16];
+	int i, n = 0, on = 0;
+
+	/* rp4pro (RP4-56): note the host clocks; hba is gone after the remove */
+	list_for_each_entry(clki, &hba->clk_list_head, list) {
+		if (n < ARRAY_SIZE(clks) && !IS_ERR_OR_NULL(clki->clk)) {
+			clks[n] = clki->clk;
+			names[n++] = clki->name;
+		}
+	}
 
 	ufshcd_pltfrm_remove(pdev);
+
+	for (i = 0; i < n; i++) {
+		if (__clk_is_enabled(clks[i])) {
+			on++;
+			dev_info(&pdev->dev, "rp4pro remove: clock %s still enabled\n", names[i]);
+		}
+	}
+	dev_info(&pdev->dev, "rp4pro remove: %d of %d host clocks still enabled, ref clk %s\n",
+		 on, n, host && host->ref_clk_enabled ? "on" : "off");
 
 	/*
 	 * ufshcd_hba_exit() leaves always_on rails (broken VCC, the VCCQx
