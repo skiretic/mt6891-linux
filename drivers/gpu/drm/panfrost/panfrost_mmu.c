@@ -429,6 +429,23 @@ int panfrost_mmu_as_get(struct panfrost_device *pfdev, struct panfrost_mmu *mmu)
 		lru_mmu->as = -1;
 	}
 
+	/*
+	 * The previous user of this AS may have left it faulty: an
+	 * unhandled fault disables the AS and masks its interrupts in
+	 * as_faulty_mask, and only the reuse path above (same mmu) or a
+	 * full reset cleared that.  Releasing or reclaiming the AS kept the
+	 * bits, so its next user ran with its MMU interrupts masked and
+	 * every page fault of that user, growable heap faults included,
+	 * hung its job until the scheduler timeout.  Start clean.
+	 */
+	if (pfdev->as_faulty_mask & (BIT(as) | BIT(16 + as))) {
+		u32 mask = BIT(as) | BIT(16 + as);
+
+		mmu_write(pfdev, MMU_INT_CLEAR, mask);
+		pfdev->as_faulty_mask &= ~mask;
+		mmu_write(pfdev, MMU_INT_MASK, ~pfdev->as_faulty_mask);
+	}
+
 	/* Assign the free or reclaimed AS to the FD */
 	mmu->as = as;
 	set_bit(as, &pfdev->as_alloc_mask);
