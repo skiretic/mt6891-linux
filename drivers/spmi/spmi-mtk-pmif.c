@@ -53,6 +53,13 @@ struct pmif_data {
 	u32	soc_chan;
 	u8	spmi_ver;
 	u32	num_spmi_buses;
+	/*
+	 * Send each read once and wait only for WFVLDCLR, as before
+	 * 84c72fc05f73: the read-retry workaround (status bit 18 as an error
+	 * flag, the command re-sent while the FSM may still be busy) is from
+	 * MT8196 and is not what the MT6893 vendor PMIF driver does.
+	 */
+	bool	no_read_retry;
 };
 
 struct pmif_bus {
@@ -60,6 +67,7 @@ struct pmif_bus {
 	void __iomem	*spmimst_base;
 	struct spmi_controller *ctrl;
 	struct irq_domain *dom;
+	bool		sta_logged;
 	int irq;
 	struct clk_bulk_data clks[PMIF_MAX_CLKS];
 	size_t nclks;
@@ -387,8 +395,26 @@ static int pmif_spmi_read_cmd(struct spmi_controller *ctrl, u8 opc, u8 sid,
 		return ret;
 	}
 
+	if (!pbus->sta_logged) {
+		pbus->sta_logged = true;
+		dev_info(&ctrl->dev, "first read: SWINF sta 0x%08x (fsm %u, bit18 %u)%s\n",
+			 data, GET_SWINF(data), GET_SWINFERR(data),
+			 arb->data->no_read_retry ? ", no read retry" : "");
+	}
+
 	cmd = (opc << 30) | (sid << 24) | ((len - 1) << 16) | addr;
-	do {
+	if (arb->data->no_read_retry) {
+		/* Send the command once (the 7.3 and vendor sequence). */
+		pmif_writel(arb, pbus, cmd, inf_reg->ch_send);
+
+		/*
+		 * Wait for Software Interface FSM state to be WFVLDCLR,
+		 * read the data and clear the valid flag.
+		 */
+		ret = readl_poll_timeout_atomic(pbus->base + arb->data->regs[inf_reg->ch_sta],
+						data, GET_SWINF(data) == SWINF_WFVLDCLR,
+						PMIF_DELAY_US, PMIF_TIMEOUT_US);
+	} else do {
 		/* Send the command. */
 		pmif_writel(arb, pbus, cmd, inf_reg->ch_send);
 
@@ -418,7 +444,8 @@ static int pmif_spmi_read_cmd(struct spmi_controller *ctrl, u8 opc, u8 sid,
 
 	if (ret < 0) {
 		raw_spin_unlock_irqrestore(&pbus->lock, flags);
-		dev_err(&ctrl->dev, "failed to wait for SWINF_WFVLDCLR\n");
+		dev_err(&ctrl->dev, "failed to wait for SWINF_WFVLDCLR: sid %u addr 0x%04x sta 0x%08x, %d\n",
+			sid, addr, data, ret);
 		return ret;
 	}
 
@@ -648,6 +675,13 @@ static const struct pmif_data mt6873_pmif_arb = {
 	.regs = mt6873_regs,
 	.spmimst_regs = mt6873_spmi_regs,
 	.soc_chan = 2,
+};
+
+static const struct pmif_data mt6893_pmif_arb = {
+	.regs = mt6873_regs,
+	.spmimst_regs = mt6873_spmi_regs,
+	.soc_chan = 2,
+	.no_read_retry = true,
 };
 
 static const struct pmif_data mt8195_pmif_arb = {
@@ -889,10 +923,11 @@ static const struct of_device_id mtk_spmi_match_table[] = {
 		 * The vendor MT6893 PMIF uses "mediatek,mt6885-pmif" mapped to
 		 * mt6xxx_pmif_arb, and its mt6xxx_regs / mt6xxx_spmi_regs are
 		 * byte-identical to mt6873_regs / mt6873_spmi_regs here, so
-		 * reuse the mt6873 data verbatim.
+		 * reuse the mt6873 registers. Reads keep the vendor (and 7.3)
+		 * single-send sequence: see no_read_retry.
 		 */
 		.compatible = "mediatek,mt6893-spmi",
-		.data = &mt6873_pmif_arb,
+		.data = &mt6893_pmif_arb,
 	}, {
 		.compatible = "mediatek,mt8195-spmi",
 		.data = &mt8195_pmif_arb,
