@@ -3509,6 +3509,27 @@ mtk_dsi_connector_detect(struct drm_connector *connector, bool force)
  * connector re-probe (drm_helper_hpd_irq_event) as soon as it has registered,
  * that lands back in mtk_dsi_connector_get_modes(), and the real modes appear.
  */
+/*
+ * Linux 7.4 (b7797081ccfe "drm/panel: embed a drm_bridge into every
+ * drm_panel") registers a bridge for every panel, so of_drm_find_bridge() on
+ * the panel's node now returns the panel's own bridge.  This driver treats a
+ * bridge as "something else downstream that creates the connector":
+ * mtk_dsi_create_conn_enc() then attaches it with
+ * DRM_BRIDGE_ATTACH_NO_CONNECTOR and creates no connector, dsi->conn.dev stays
+ * NULL, and the first DSI_FILL_MODE_BY_CONNETOR oopses on
+ * conn->dev->mode_config.mutex (image 52b, 1.24 s).  Drive the panel directly
+ * as on 7.3: drop the bridge when it is the panel's own.
+ */
+static struct drm_bridge *mtk_dsi_real_bridge(struct drm_bridge *bridge,
+					      struct drm_panel *panel)
+{
+	if (IS_ERR_OR_NULL(bridge))
+		return bridge;
+	if (!IS_ERR_OR_NULL(panel) && bridge == &panel->bridge)
+		return NULL;
+	return bridge;
+}
+
 static void mtk_dsi_resolve_panel(struct mtk_dsi *dsi)
 {
 	struct device_node *endpoint, *remote_node;
@@ -3536,9 +3557,11 @@ static void mtk_dsi_resolve_panel(struct mtk_dsi *dsi)
 	if (!IS_ERR_OR_NULL(panel))
 		dsi->panel = panel;
 
-	bridge = of_drm_find_bridge(remote_node);
+	bridge = mtk_dsi_real_bridge(of_drm_find_bridge(remote_node), panel);
 	if (!IS_ERR_OR_NULL(bridge))
 		dsi->bridge = bridge;
+	else if (!IS_ERR_OR_NULL(panel) && dsi->bridge == &panel->bridge)
+		dsi->bridge = NULL;
 
 	of_node_put(remote_node);
 
@@ -7792,6 +7815,11 @@ static int mtk_dsi_io_cmd(struct mtk_ddp_comp *comp, struct cmdq_pkt *handle,
 		mode = (struct drm_display_mode **)params;
 		panel_ext = mtk_dsi_get_panel_ext(comp);
 
+		/* no connector (see mtk_dsi_real_bridge) or no modes yet */
+		if (!dsi->conn.dev || list_empty(&dsi->conn.modes)) {
+			*mode = NULL;
+			break;
+		}
 		*mode = list_first_entry(&dsi->conn.modes,
 				struct drm_display_mode, head);
 		break;
@@ -7822,6 +7850,10 @@ static int mtk_dsi_io_cmd(struct mtk_ddp_comp *comp, struct cmdq_pkt *handle,
 		struct drm_connector *conn = &dsi->conn;
 		int max_width, max_height;
 
+		if (!conn->dev) {
+			dev_err(dsi->dev, "no DSI connector: cannot fill modes\n");
+			break;
+		}
 		mutex_lock(&conn->dev->mode_config.mutex);
 		max_width = conn->dev->mode_config.max_width;
 		max_height = conn->dev->mode_config.max_height;
@@ -9065,6 +9097,7 @@ static int mtk_dsi_probe(struct platform_device *pdev)
 
 			dsi->bridge = of_drm_find_bridge(remote_node);
 			dsi->panel = of_drm_find_panel(remote_node);
+			dsi->bridge = mtk_dsi_real_bridge(dsi->bridge, dsi->panel);
 			of_node_put(remote_node);
 			if (IS_ERR_OR_NULL(dsi->bridge) && IS_ERR_OR_NULL(dsi->panel)) {
 				/*
