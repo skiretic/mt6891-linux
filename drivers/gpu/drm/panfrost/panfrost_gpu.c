@@ -107,10 +107,14 @@ int panfrost_gpu_soft_reset(struct panfrost_device *pfdev)
 		  GPU_IRQ_CLEAN_CACHES_COMPLETED);
 
 	/*
-	 * Even though all in-flight jobs should have released their cycle counter
-	 * references upon reset, perfcnt's might still hang about.
+	 * The reset stopped the cycle counter, but its references survive it:
+	 * in-flight jobs dropped theirs before the reset, an active perfcnt
+	 * session keeps its own across it.  Restart the counter for them.
 	 */
-	atomic_set(&pfdev->cycle_counter.use_count, 0);
+	scoped_guard(spinlock_irqsave, &pfdev->cycle_counter.lock) {
+		if (atomic_read(&pfdev->cycle_counter.use_count) > 0)
+			gpu_write(pfdev, GPU_CMD, GPU_CMD_CYCLE_COUNT_START);
+	}
 
 	return 0;
 }

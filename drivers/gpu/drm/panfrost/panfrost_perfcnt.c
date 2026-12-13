@@ -39,6 +39,8 @@ struct panfrost_perfcnt {
 	struct completion dump_comp;
 	u32 state;
 	bool owns_as_ref;
+	/* Held from enable to disable; a GPU reset does not drop it. */
+	bool owns_cycle_counter_ref;
 };
 
 static void panfrost_perfcnt_hw_disable(struct panfrost_device *pfdev)
@@ -53,9 +55,13 @@ static void panfrost_perfcnt_hw_disable(struct panfrost_device *pfdev)
 	gpu_write(pfdev, GPU_PRFCNT_TILER_EN, 0);
 
 	if (perfcnt->owns_as_ref) {
-		panfrost_cycle_counter_put(pfdev);
 		panfrost_mmu_as_put(pfdev, perfcnt->mapping->mmu);
 		perfcnt->owns_as_ref = false;
+	}
+
+	if (perfcnt->owns_cycle_counter_ref) {
+		panfrost_cycle_counter_put(pfdev);
+		perfcnt->owns_cycle_counter_ref = false;
 	}
 }
 
@@ -86,7 +92,10 @@ static int panfrost_perfcnt_hw_enable(struct panfrost_device *pfdev)
 		return ret;
 
 	perfcnt->owns_as_ref = true;
-	panfrost_cycle_counter_get(pfdev);
+	if (!perfcnt->owns_cycle_counter_ref) {
+		panfrost_cycle_counter_get(pfdev);
+		perfcnt->owns_cycle_counter_ref = true;
+	}
 
 	as = ret;
 	cfg = GPU_PERFCNT_CFG_AS(as) |
@@ -437,7 +446,11 @@ void panfrost_perfcnt_reset(struct panfrost_device *pfdev)
 	if (!perfcnt->user)
 		return;
 
-	/* All active AS are released during the MMU post_reset. */
+	/*
+	 * All active AS are released during the MMU post_reset.  The cycle
+	 * counter reference is kept: panfrost_gpu_soft_reset() restarted the
+	 * counter for it.
+	 */
 	perfcnt->owns_as_ref = false;
 	perfcnt->state |= PANFROST_PERFCNT_SESSION_INTERRUPTED_BY_RESET;
 	if (panfrost_perfcnt_hw_enable(pfdev))
