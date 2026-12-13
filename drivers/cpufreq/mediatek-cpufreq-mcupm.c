@@ -438,25 +438,42 @@ static int mcupm_read_rails(struct mcupm_cpufreq *m)
 	u8 sel;
 	int ret, i;
 
+	/*
+	 * Name each PMIC access before it is made: both buses time out and
+	 * return an error, so a failure prints which read it was; if the
+	 * console stops after one of these lines, that access never returned.
+	 */
+	dev_info(m->dev, "pmic: reading vproc1 (spmi usid 6)\n");
 	/* vproc1 = MT6315 usid 6 vbuck1 (L+B), vproc2 = usid 7 vbuck3 (LL+CCI) */
 	ret = spmi_read_u8(m->spmi, 6, MT6315_BUCK_TOP_ELR0, &sel);
-	if (ret)
+	if (ret) {
+		dev_err(m->dev, "pmic: vproc1 read (spmi usid 6 reg 0x%x): %d\n",
+			MT6315_BUCK_TOP_ELR0, ret);
 		return ret;
+	}
 	m->vproc[0] = sel * 625;
 	ret = spmi_read_u8(m->spmi, 7, MT6315_BUCK_TOP_ELR4, &sel);
-	if (ret)
+	if (ret) {
+		dev_err(m->dev, "pmic: vproc2 read (spmi usid 7 reg 0x%x): %d\n",
+			MT6315_BUCK_TOP_ELR4, ret);
 		return ret;
+	}
 	m->vproc[1] = sel * 625;
 
+	dev_info(m->dev, "pmic: spmi ok, reading MT6359 (pwrap)\n");
 	/* MT6359P moved the VSRAM_PROC registers (mt6359-regulator.c) */
 	ret = regmap_read(m->pwrap, MT6359P_HWCID, &hwcid);
-	if (ret)
+	if (ret) {
+		dev_err(m->dev, "pmic: hwcid read (pwrap): %d\n", ret);
 		return ret;
+	}
 	m->mt6359p = hwcid >= MT6359P_CHIP_VER;
 	for (i = 0; i < 2; i++) {
 		ret = mcupm_read_vsram(m, i);
-		if (ret)
+		if (ret) {
+			dev_err(m->dev, "pmic: vsram%d read (pwrap): %d\n", i + 1, ret);
 			return ret;
+		}
 	}
 
 	dev_info(m->dev, "pmic hwcid 0x%04x (%s)\n", hwcid,
