@@ -6,7 +6,7 @@
 #ifndef MTK_DRM_DRV_H
 #define MTK_DRM_DRV_H
 
-#include <drm/drm_fb_helper.h>
+#include <drm/clients/drm_fbdev_helper.h>
 #include <drm/mediatek_drm.h>
 #include <linux/types.h>
 #include <linux/io.h>

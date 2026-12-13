@@ -3319,7 +3319,7 @@ static enum scsi_qc_status ufshcd_queuecommand(struct Scsi_Host *host,
 		dev_warn_ratelimited(hba->dev,
 			"write guard: refused opcode 0x%02x to LUN %llu\n",
 			cmd->cmnd[0], cmd->device->lun);
-		scsi_build_sense(cmd, 0, DATA_PROTECT, 0x27, 0x00);
+		scsi_set_sense(cmd, 0, DATA_PROTECT, scsi_sense_code(0x27, 0x00));
 		scsi_done(cmd);
 		return 0;
 	}

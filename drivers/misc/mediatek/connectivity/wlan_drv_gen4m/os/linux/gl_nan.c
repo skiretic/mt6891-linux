@@ -151,6 +151,13 @@ static int nanInit(struct net_device *prDev)
  * \return (none)
  */
 /*----------------------------------------------------------------------------*/
+/* 7.4 removed ndo_do_ioctl; the private ioctls arrive here */
+static int nanDoIOCTL_siocdevprivate(struct net_device *dev, struct ifreq *ifr,
+				void __user *data, int cmd)
+{
+	return nanDoIOCTL(dev, ifr, cmd);
+}
+
 static void nanUninit(IN struct net_device *prDev)
 {
 }
@@ -159,7 +166,7 @@ const struct net_device_ops nan_netdev_ops = {
 	.ndo_stop = nanStop,
 	.ndo_set_rx_mode = nanSetMulticastList,
 	.ndo_get_stats = nanGetStats,
-	.ndo_do_ioctl = nanDoIOCTL,
+	.ndo_siocdevprivate = nanDoIOCTL_siocdevprivate,
 	.ndo_start_xmit = nanHardStartXmit,
 	.ndo_select_queue = wlanSelectQueue,
 	.ndo_init = nanInit,

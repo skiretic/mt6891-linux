@@ -6945,9 +6945,10 @@ int mtk_cfg_change_iface(struct wiphy *wiphy,
 
 int mtk_cfg_add_key(struct wiphy *wiphy,
 		    struct wireless_dev *wdev, int link_id, u8 key_index,
-		    bool pairwise, const u8 *mac_addr,
+		    enum nl80211_key_type key_type, const u8 *mac_addr,
 		    struct key_params *params)
 {
+	bool pairwise = key_type == NL80211_KEYTYPE_PAIRWISE;
 	struct net_device *ndev = wdev->netdev;
 	struct GLUE_INFO *prGlueInfo = NULL;
 
@@ -6970,9 +6971,10 @@ int mtk_cfg_add_key(struct wiphy *wiphy,
 
 int mtk_cfg_get_key(struct wiphy *wiphy,
 		    struct wireless_dev *wdev, int link_id, u8 key_index,
-		    bool pairwise, const u8 *mac_addr, void *cookie,
+		    enum nl80211_key_type key_type, const u8 *mac_addr, void *cookie,
 		    void (*callback)(void *cookie, struct key_params *))
 {
+	bool pairwise = key_type == NL80211_KEYTYPE_PAIRWISE;
 	struct net_device *ndev = wdev->netdev;
 	struct GLUE_INFO *prGlueInfo = NULL;
 
@@ -6994,8 +6996,9 @@ int mtk_cfg_get_key(struct wiphy *wiphy,
 
 int mtk_cfg_del_key(struct wiphy *wiphy,
 		    struct wireless_dev *wdev, int link_id, u8 key_index,
-		    bool pairwise, const u8 *mac_addr)
+		    enum nl80211_key_type key_type, const u8 *mac_addr)
 {
+	bool pairwise = key_type == NL80211_KEYTYPE_PAIRWISE;
 	struct net_device *ndev = wdev->netdev;
 	struct GLUE_INFO *prGlueInfo = NULL;
 

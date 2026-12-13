@@ -513,6 +513,13 @@ static int p2pInit(struct net_device *prDev)
  * \return (none)
  */
 /*----------------------------------------------------------------------------*/
+/* 7.4 removed ndo_do_ioctl; the private ioctls arrive here */
+static int p2pDoIOCTL_siocdevprivate(struct net_device *dev, struct ifreq *ifr,
+				void __user *data, int cmd)
+{
+	return p2pDoIOCTL(dev, ifr, cmd);
+}
+
 static void p2pUninit(IN struct net_device *prDev)
 {
 } /* end of p2pUninit() */
@@ -523,7 +530,7 @@ const struct net_device_ops p2p_netdev_ops = {
 	.ndo_set_mac_address = p2pSetMACAddress,
 	.ndo_set_rx_mode = p2pSetMulticastList,
 	.ndo_get_stats = p2pGetStats,
-	.ndo_do_ioctl = p2pDoIOCTL,
+	.ndo_siocdevprivate = p2pDoIOCTL_siocdevprivate,
 	.ndo_start_xmit = p2pHardStartXmit,
 	/* .ndo_select_queue       = p2pSelectQueue, */
 	.ndo_select_queue = wlanSelectQueue,

@@ -22,7 +22,6 @@
 #include <drm/drm_timeout.h>
 
 #include "panfrost_device.h"
-#include "panfrost_drv.h"
 #include "panfrost_features.h"
 #include "panfrost_gem.h"
 #include "panfrost_mmu.h"

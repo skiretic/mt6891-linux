@@ -2437,12 +2437,19 @@ static void wlanNetUnregister(struct wireless_dev *prWdev)
 #endif
 } /* end of wlanNetUnregister() */
 
+/* 7.4 removed ndo_do_ioctl; the private ioctls arrive here */
+static int wlanDoIOCTL_siocdevprivate(struct net_device *dev, struct ifreq *ifr,
+				void __user *data, int cmd)
+{
+	return wlanDoIOCTL(dev, ifr, cmd);
+}
+
 static const struct net_device_ops wlan_netdev_ops = {
 	.ndo_open = wlanOpen,
 	.ndo_stop = wlanStop,
 	.ndo_set_rx_mode = wlanSetMulticastList,
 	.ndo_get_stats = wlanGetStats,
-	.ndo_do_ioctl = wlanDoIOCTL,
+	.ndo_siocdevprivate = wlanDoIOCTL_siocdevprivate,
 	.ndo_start_xmit = wlanHardStartXmit,
 	.ndo_init = wlanInit,
 	.ndo_uninit = wlanUninit,
