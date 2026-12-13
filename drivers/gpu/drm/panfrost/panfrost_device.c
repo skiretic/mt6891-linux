@@ -252,6 +252,22 @@ static ssize_t core_clk_rate_store(struct device *dev,
 
 static DEVICE_ATTR_RW(core_clk_rate);
 
+/*
+ * Undo the chopin globals of panfrost_clk_init() at unbind/remove or a
+ * failed probe: the core_clk_rate file would otherwise outlive the driver
+ * (after rmmod its show/store point into freed module text) and its
+ * handlers would dereference the freed panfrost_device through
+ * chopin_pfdev.  device_remove_file() waits for running handlers.
+ */
+static void chopin_clk_globals_fini(struct panfrost_device *pfdev)
+{
+	mt6893_clk_trace_fini();
+	device_remove_file(pfdev->base.dev, &dev_attr_core_clk_rate);
+	chopin_pfdev = NULL;
+	chopin_core_pll = NULL;
+	chopin_core_slow = NULL;
+}
+
 static int panfrost_clks_enable(struct panfrost_device *pfdev, bool on_resume)
 {
 	int err;
@@ -355,7 +371,7 @@ unprepare_bus_ace_clock:
 unprepare_bus_clock:
 	clk_unprepare(pfdev->bus_clock);
 unprepare_clock:
-	mt6893_clk_trace_fini();
+	chopin_clk_globals_fini(pfdev);
 	clk_unprepare(pfdev->clock);
 
 	return err;
@@ -363,7 +379,7 @@ unprepare_clock:
 
 static void panfrost_clk_fini(struct panfrost_device *pfdev)
 {
-	mt6893_clk_trace_fini();
+	chopin_clk_globals_fini(pfdev);
 	panfrost_clks_disable(pfdev, true);
 	clk_unprepare(pfdev->bus_ace_clock);
 	clk_unprepare(pfdev->bus_clock);
@@ -526,6 +542,15 @@ static void chopin_mtcmos_on(struct panfrost_device *pfdev)
 }
 
 /*
+ * The rails stay on for good once enabled (see below), so their handles are
+ * plain regulator_get() ones that are never put: with devm handles every
+ * failed or deferred probe and every unbind put a handle that was still
+ * enabled (WARN in _regulator_put(), and one more use count on the rail per
+ * retry).  A later probe of the same module instance reuses them.
+ */
+static struct regulator *mt6893_vgpu, *mt6893_vsram;
+
+/*
  * MT6893 boards that describe the GPU rails in DT (mali-supply = the MT6315
  * buck that feeds the GPU, sram-supply = its SRAM LDO), e.g. the Retroid
  * Pocket 4 Pro, where vgpu11 is not a GPU rail.  Order as the vendor gpufreq
@@ -548,14 +573,18 @@ static int mt6893_gpu_dt_rails_on(struct device *dev)
 	if (!of_property_present(dev->of_node, "mali-supply"))
 		return 0;
 
-	vgpu = devm_regulator_get(dev, "mali");
+	if (mt6893_vgpu)
+		return 1;
+
+	vgpu = regulator_get(dev, "mali");
 	if (IS_ERR(vgpu))
 		return dev_err_probe(dev, PTR_ERR(vgpu), "mali-supply\n");
 
-	vsram = devm_regulator_get_optional(dev, "sram");
+	vsram = regulator_get_optional(dev, "sram");
 	if (IS_ERR(vsram)) {
-		if (PTR_ERR(vsram) != -ENODEV)
-			return dev_err_probe(dev, PTR_ERR(vsram), "sram-supply\n");
+		ret = PTR_ERR(vsram);
+		if (ret != -ENODEV)
+			goto err_put_vgpu;
 		vsram = NULL;
 	}
 
@@ -567,18 +596,30 @@ static int mt6893_gpu_dt_rails_on(struct device *dev)
 
 	ret = regulator_enable(vgpu);
 	if (ret)
-		return dev_err_probe(dev, ret, "enable vgpu\n");
+		goto err_put_vsram;
 
 	if (vsram) {
 		ret = regulator_enable(vsram);
-		if (ret)
-			return dev_err_probe(dev, ret, "enable vsram\n");
+		if (ret) {
+			/* Nothing is powered from it yet (MTCMOS still off). */
+			regulator_disable(vgpu);
+			goto err_put_vsram;
+		}
 	}
 
+	mt6893_vgpu = vgpu;
+	mt6893_vsram = vsram;
 	dev_info(dev, "GPU rails on: vgpu %d uV, vsram %d uV\n",
 		 regulator_get_voltage(vgpu),
 		 vsram ? regulator_get_voltage(vsram) : 0);
 	return 1;
+
+err_put_vsram:
+	if (!IS_ERR_OR_NULL(vsram))
+		regulator_put(vsram);
+err_put_vgpu:
+	regulator_put(vgpu);
+	return dev_err_probe(dev, ret, "GPU rails\n");
 }
 
 static int chopin_gpu_rails_on(struct device *dev)
@@ -596,12 +637,12 @@ static int chopin_gpu_rails_on(struct device *dev)
 	/* Same order as the vendor gpufreq driver.  Going through the SPM
 	 * domain-supply path instead hard-resets this board. */
 	vsram = regulator_get(NULL, "vsram_others");
-	if (!IS_ERR_OR_NULL(vsram))
-		regulator_enable(vsram);
+	if (!IS_ERR_OR_NULL(vsram) && regulator_enable(vsram))
+		dev_warn(dev, "chopin: cannot enable vsram_others\n");
 
 	vgpu = regulator_get(NULL, "vgpu11");
-	if (!IS_ERR_OR_NULL(vgpu))
-		regulator_enable(vgpu);
+	if (!IS_ERR_OR_NULL(vgpu) && regulator_enable(vgpu))
+		dev_warn(dev, "chopin: cannot enable vgpu11\n");
 
 	return 0;
 }
@@ -761,10 +802,8 @@ int panfrost_device_init(struct panfrost_device *pfdev)
 #endif
 
 	pfdev->iomem = devm_platform_ioremap_resource(to_platform_device(pfdev->base.dev), 0);
-	if (IS_ERR(pfdev->iomem)) {
-		err = PTR_ERR(pfdev->iomem);
-		goto out_regulator;
-	}
+	if (IS_ERR(pfdev->iomem))
+		return PTR_ERR(pfdev->iomem);
 
 	err = panfrost_pm_domain_init(pfdev);
 	if (err)
