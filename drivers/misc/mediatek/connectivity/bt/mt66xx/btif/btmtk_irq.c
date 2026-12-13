@@ -458,7 +458,10 @@ void bt_free_irq(enum bt_irq_type irq_type)
 
 	pirq = bt_irq_table[irq_type];
 	if (pirq) {
-		disable_irq_wake(pirq->irq_num);
+		/* only armed when bt_wakeup_enable (see bt_request_irq): an unarmed
+		 * disable is the 'Unbalanced IRQ wake disable' WARN on every BT off */
+		if (bt_wakeup_enable)
+			disable_irq_wake(pirq->irq_num);
 		free_irq(pirq->irq_num, pirq);
 		pirq->active = FALSE;
 		bt_irq_table[irq_type] = NULL;
