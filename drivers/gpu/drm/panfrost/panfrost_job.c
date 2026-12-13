@@ -1056,8 +1056,14 @@ panfrost_reset(struct panfrost_device *pfdev,
 
 	/* rp4pro (RP4-59): best effort, write back what jobs that skipped
 	 * their end-of-job clean left in the L2 before the reset drops it.
-	 * Short timeout: the GPU may be stuck. */
+	 * Short timeout: the GPU may be stuck.  Hold the reset lock like the
+	 * reset itself: a perfcnt dump programs the GPU under the read side
+	 * and clears CLEAN_CACHES_COMPLETED, which would hide the completion
+	 * this clean polls for.  The dump's own waiter is completed by
+	 * panfrost_perfcnt_reset() below. */
 	if (READ_ONCE(pfdev->l2_dirty) && !READ_ONCE(pfdev->wedged)) {
+		guard(rwsem_write)(&pfdev->reset.lock);
+
 		gpu_write(pfdev, GPU_INT_MASK, 0);
 		synchronize_irq(pfdev->gpu_irq);
 		panfrost_gpu_clean_caches(pfdev, 5000);
