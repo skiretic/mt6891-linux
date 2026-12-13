@@ -840,10 +840,10 @@ int panfrost_device_init(struct panfrost_device *pfdev)
 	 * we have just powered the device up but did not go through the PM
 	 * runtime resume callback, so we need to update these ourselves.
 	 */
-	pm_runtime_get_noresume(pfdev->base.dev);
-	pm_runtime_set_active(pfdev->base.dev);
+	/* rp4pro 7.4 port: runtime PM was already enabled and a reference
+	 * taken with pm_runtime_get_sync() before the first register access
+	 * (chopin display stack commit), so do not enable it a second time. */
 	pm_runtime_mark_last_busy(pfdev->base.dev);
-	pm_runtime_enable(pfdev->base.dev);
 	pm_runtime_set_autosuspend_delay(pfdev->base.dev, 50); /* ~3 frames */
 	pm_runtime_use_autosuspend(pfdev->base.dev);
 
