@@ -1205,10 +1205,16 @@ static irqreturn_t panfrost_mmu_irq_handler_thread(int irq, void *data)
 					break;
 				}
 			}
-			if (owner) {
+			/*
+			 * The context may be on its way out: its last ref
+			 * dropped and panfrost_mmu_release_ctx() waits for
+			 * as_lock to take it off the list.  Only use it if a
+			 * reference can still be taken.
+			 */
+			if (owner && !kref_get_unless_zero(&owner->refcount))
+				owner = NULL;
+			if (owner)
 				cpu_pa = owner->pgtbl_ops->iova_to_phys(owner->pgtbl_ops, addr);
-				panfrost_mmu_ctx_get(owner);
-			}
 			dev_err(pfdev->base.dev,
 				"fault AS%d VA 0x%llx status 0x%x: owner %s[%d], CPU page table %s (pa 0x%llx), %s page tables\n",
 				as, addr, fault_status,
