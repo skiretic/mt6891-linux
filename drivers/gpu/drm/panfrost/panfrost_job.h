@@ -38,6 +38,8 @@ struct panfrost_job {
 
 	struct panfrost_engine_usage *engine_usage;
 	bool is_profiled;
+	/* This job holds a cycle counter reference (taken when it started). */
+	bool cycle_counter_ref;
 	ktime_t start_time;
 	u64 start_cycles;
 
