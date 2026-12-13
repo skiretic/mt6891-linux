@@ -205,6 +205,8 @@ struct panfrost_mmu {
 	struct io_pgtable_ops *pgtbl_ops;
 	struct drm_mm mm;
 	spinlock_t mm_lock;
+	/* rp4pro: end of the user GPU VA (exclusive), 4 GB or 2^user_va_bits */
+	u64 va_end;
 	int as;
 	atomic_t as_count;
 	struct list_head list;

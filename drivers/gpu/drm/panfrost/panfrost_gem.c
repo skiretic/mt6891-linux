@@ -209,8 +209,23 @@ int panfrost_gem_open(struct drm_gem_object *obj, struct drm_file *file_priv)
 
 	mapping->mmu = panfrost_mmu_ctx_get(priv->mmu);
 	spin_lock(&mapping->mmu->mm_lock);
-	ret = drm_mm_insert_node_generic(&mapping->mmu->mm, &mapping->mmnode,
-					 size >> PAGE_SHIFT, align, color, 0);
+	/*
+	 * rp4pro (RP4-78): with a VA above 4 GB, non-executable BOs go there
+	 * first; executable ones always stay below 4 GB (see user_va_bits in
+	 * panfrost_mmu.c).
+	 */
+	ret = -ENOSPC;
+	if (bo->noexec && mapping->mmu->va_end > SZ_4G)
+		ret = drm_mm_insert_node_in_range(&mapping->mmu->mm, &mapping->mmnode,
+						  size >> PAGE_SHIFT, align, color,
+						  SZ_4G >> PAGE_SHIFT,
+						  mapping->mmu->va_end >> PAGE_SHIFT,
+						  DRM_MM_INSERT_BEST);
+	if (ret)
+		ret = drm_mm_insert_node_in_range(&mapping->mmu->mm, &mapping->mmnode,
+						  size >> PAGE_SHIFT, align, color,
+						  0, SZ_4G >> PAGE_SHIFT,
+						  DRM_MM_INSERT_BEST);
 	spin_unlock(&mapping->mmu->mm_lock);
 	if (ret)
 		goto err;

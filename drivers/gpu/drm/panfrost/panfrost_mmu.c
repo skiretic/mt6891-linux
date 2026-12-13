@@ -19,6 +19,7 @@
 #include <linux/sizes.h>
 #include <linux/vmalloc.h>
 #include <linux/ktime.h>
+#include <linux/compat.h>
 
 #include "panfrost_device.h"
 #include "panfrost_mmu.h"
@@ -45,6 +46,23 @@ MODULE_PARM_DESC(legacy_pgtable, "Use the legacy Mali LPAE page table format for
 static bool panfrost_ptw_uncached;
 module_param_named(ptw_uncached, panfrost_ptw_uncached, bool, 0644);
 MODULE_PARM_DESC(ptw_uncached, "AArch64 page tables: walk them Non-cacheable (no GPU L2 allocation) for new contexts (diagnostic)");
+
+/*
+ * rp4pro (RP4-78): user GPU VA of new contexts.  Upstream panfrost gives every
+ * context 32 MB..4 GB, which a big Vulkan app (Cemu's texture cache) runs out
+ * of long before RAM: every BO is GPU-mapped when it is created.  With AArch64
+ * page tables the MMU translates va_bits (48 on Mali-G77), so 64-bit clients
+ * get 32 MB..2^user_va_bits.  Executable BOs stay below 4 GB (a Bifrost/Valhall
+ * blend descriptor holds only the low 32 bits of the blend shader address,
+ * which must share its high bits with the fragment shader), non-executable BOs
+ * go to 4 GB.. first and fall back to the low 4 GB when the high part is full.
+ * 32-bit clients and the legacy page table format keep the 4 GB layout.
+ * Read when a DRM file opens, like legacy_pgtable: 32 = upstream layout for
+ * clients started afterwards, 0 = va_bits.
+ */
+static uint panfrost_user_va_bits = 40;
+module_param_named(user_va_bits, panfrost_user_va_bits, uint, 0644);
+MODULE_PARM_DESC(user_va_bits, "GPU VA bits of new 64-bit clients with AArch64 page tables (32 = upstream 4 GB layout, 0 = all the MMU has; default 40)");
 
 /*
  * Diagnostic (rp4pro): on each of the first fault_audit unhandled faults,
@@ -1087,8 +1105,17 @@ struct panfrost_mmu *panfrost_mmu_ctx_create(struct panfrost_device *pfdev)
 	get_task_comm(mmu->owner_comm, current->group_leader);
 	mmu->owner_tgid = current->tgid;
 
-	/* 4G enough for now. can be 48-bit */
-	drm_mm_init(&mmu->mm, SZ_32M >> PAGE_SHIFT, (SZ_4G - SZ_32M) >> PAGE_SHIFT);
+	/* 4G enough for now. can be 48-bit (rp4pro: is, see user_va_bits) */
+	mmu->va_end = SZ_4G;
+	if (fmt == ARM_64_LPAE_S1 && !in_compat_syscall()) {
+		u32 bits = READ_ONCE(panfrost_user_va_bits);
+
+		if (!bits || bits > va_bits)
+			bits = va_bits;
+		if (bits > 32)
+			mmu->va_end = 1ULL << bits;
+	}
+	drm_mm_init(&mmu->mm, SZ_32M >> PAGE_SHIFT, (mmu->va_end - SZ_32M) >> PAGE_SHIFT);
 	mmu->mm.color_adjust = panfrost_drm_mm_color_adjust;
 
 	INIT_LIST_HEAD(&mmu->list);

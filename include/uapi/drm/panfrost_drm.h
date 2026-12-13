@@ -275,6 +275,13 @@ enum drm_panfrost_param {
  */
 #define DRM_PANFROST_PARAM_RP4PRO_JD_REQ	0x52503402
 
+/*
+ * rp4pro, not upstream: end (exclusive) of this file's GPU VA. BOs get VAs in
+ * [32 MB, value); executable BOs stay below 4 GB. -EINVAL on kernels without
+ * the parameter: there the VA ends at 4 GB.
+ */
+#define DRM_PANFROST_PARAM_RP4PRO_USER_VA_END	0x52503403
+
 enum drm_panfrost_gpu_coherency {
 	DRM_PANFROST_GPU_COHERENCY_ACE_LITE = 0,
 	DRM_PANFROST_GPU_COHERENCY_ACE = 1,

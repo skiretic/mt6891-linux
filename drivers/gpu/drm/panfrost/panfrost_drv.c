@@ -137,6 +137,13 @@ static int panfrost_ioctl_get_param(struct drm_device *ddev, void *data, struct 
 		param->value = JOB_REQUIREMENTS;
 		break;
 
+	case DRM_PANFROST_PARAM_RP4PRO_USER_VA_END: {
+		struct panfrost_file_priv *priv = file->driver_priv;
+
+		param->value = priv->mmu->va_end;
+		break;
+	}
+
 	default:
 		return -EINVAL;
 	}
