@@ -810,19 +810,21 @@ int panfrost_device_init(struct panfrost_device *pfdev)
 	if (err)
 		goto out_mmu;
 
+	err = panfrost_perfcnt_init(pfdev);
+	if (err)
+		goto out_job;
+
 	/*
 	 * MT6893: the first job submitted after probe is accepted by the JM
 	 * but never executed (no interrupt, no fault, slot left idle), while
 	 * the identical submission works after the timeout recovery's
 	 * panfrost_device_reset().  Repeat that reset here now that the MMU
 	 * and job manager are initialised, so the very first userspace job
-	 * already runs in the recovered state.
+	 * already runs in the recovered state.  It must come after
+	 * panfrost_perfcnt_init(): since 7.4 the reset ends in
+	 * panfrost_perfcnt_reset(), which WARNs on a NULL pfdev->perfcnt.
 	 */
 	panfrost_device_reset(pfdev, true);
-
-	err = panfrost_perfcnt_init(pfdev);
-	if (err)
-		goto out_job;
 
 	err = panfrost_gem_init(pfdev);
 	if (err)
