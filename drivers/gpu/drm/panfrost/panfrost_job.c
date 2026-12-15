@@ -1438,9 +1438,20 @@ void panfrost_jm_close(struct drm_file *file)
  * ("AS_ACTIVE bit stuck"), the soft reset then timed out and the hard reset
  * at 836 MHz was followed by a fault storm.  Only the slot's current job is
  * stopped; JS_COMMAND_NEXT is left alone.  Returns the stopped slot mask.
+ *
+ * job_lock keeps software from starting a job here, but the job manager
+ * promotes JS_*_NEXT on its own: if the current job ends between the
+ * JS_CONFIG read and the JS_COMMAND write, a plain HARD_STOP lands on the
+ * job of another address space that was queued behind it.  With jobchain
+ * disambiguation the two jobs of a slot carry opposite JOB_CHAIN_FLAGs
+ * (panfrost_enqueue_job()), so HARD_STOP_0/1 with the flag read together
+ * with the AS only acts on the job that was checked (as the context
+ * destroy path and kbase do).  Without the feature a slot has no _NEXT job
+ * (credit_limit 1), and the plain HARD_STOP is safe.
  */
 u32 panfrost_job_hard_stop_as(struct panfrost_device *pfdev, int as)
 {
+	bool disamb = panfrost_has_hw_feature(pfdev, HW_FEATURE_JOBCHAIN_DISAMBIGUATION);
 	unsigned long flags;
 	u32 stopped = 0;
 	int js;
@@ -1449,10 +1460,14 @@ u32 panfrost_job_hard_stop_as(struct panfrost_device *pfdev, int as)
 	for (js = 0; js < NUM_JOB_SLOTS; js++) {
 		u32 status = job_read(pfdev, JS_STATUS(js));
 		u32 cfg = job_read(pfdev, JS_CONFIG(js));
+		u32 cmd = JS_COMMAND_HARD_STOP;
 
 		if (status != 0x08 /* ACTIVE */ || (cfg & 0xf) != (u32)as)
 			continue;
-		job_write(pfdev, JS_COMMAND(js), JS_COMMAND_HARD_STOP);
+		if (disamb)
+			cmd = (cfg & JS_CONFIG_JOB_CHAIN_FLAG) ?
+			      JS_COMMAND_HARD_STOP_1 : JS_COMMAND_HARD_STOP_0;
+		job_write(pfdev, JS_COMMAND(js), cmd);
 		stopped |= BIT(js);
 	}
 	spin_unlock_irqrestore(&pfdev->js->job_lock, flags);
