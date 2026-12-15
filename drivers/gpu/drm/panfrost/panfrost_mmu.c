@@ -1196,10 +1196,29 @@ static irqreturn_t panfrost_mmu_irq_handler(int irq, void *data)
 	return IRQ_WAKE_THREAD;
 }
 
+/*
+ * Pending MMU interrupts, without the ASes in as_faulty_mask.  RAWSTAT
+ * ignores MMU_INT_MASK, and a disabled faulty AS keeps reporting faults
+ * there until panfrost_mmu_as_get() clears them and enables the AS again.
+ * Read both under as_lock: as_get() clears the bits and the faulty state
+ * together under it, so a stale bit is never seen with the AS out of the
+ * mask.
+ */
+static u32 panfrost_mmu_pending(struct panfrost_device *pfdev)
+{
+	u32 status;
+
+	spin_lock(&pfdev->as_lock);
+	status = mmu_read(pfdev, MMU_INT_RAWSTAT) & ~pfdev->as_faulty_mask;
+	spin_unlock(&pfdev->as_lock);
+
+	return status;
+}
+
 static irqreturn_t panfrost_mmu_irq_handler_thread(int irq, void *data)
 {
 	struct panfrost_device *pfdev = data;
-	u32 status = mmu_read(pfdev, MMU_INT_RAWSTAT);
+	u32 status = panfrost_mmu_pending(pfdev);
 	int ret;
 
 	while (status) {
@@ -1331,7 +1350,7 @@ static irqreturn_t panfrost_mmu_irq_handler_thread(int irq, void *data)
 
 		/* If we received new MMU interrupts, process them before returning. */
 		if (!status)
-			status = mmu_read(pfdev, MMU_INT_RAWSTAT) & ~pfdev->as_faulty_mask;
+			status = panfrost_mmu_pending(pfdev);
 	}
 
 	/* Enable interrupts only if we're not about to get suspended */
