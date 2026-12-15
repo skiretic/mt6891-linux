@@ -415,11 +415,13 @@ int panfrost_mmu_as_get(struct panfrost_device *pfdev, struct panfrost_mmu *mmu)
 		if (pfdev->as_faulty_mask & mask) {
 			/* Unhandled pagefault on this AS, the MMU was
 			 * disabled. We need to re-enable the MMU after
-			 * clearing+unmasking the AS interrupts.
+			 * clearing+unmasking the AS interrupts.  Drop the AS
+			 * from as_faulty_mask before the mask is written, or
+			 * its interrupts stay masked.
 			 */
 			mmu_write(pfdev, MMU_INT_CLEAR, mask);
-			mmu_write(pfdev, MMU_INT_MASK, ~pfdev->as_faulty_mask);
 			pfdev->as_faulty_mask &= ~mask;
+			mmu_write(pfdev, MMU_INT_MASK, ~pfdev->as_faulty_mask);
 			panfrost_mmu_enable(pfdev, mmu);
 		}
 
