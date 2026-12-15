@@ -1228,7 +1228,7 @@ static irqreturn_t panfrost_mmu_irq_handler_thread(int irq, void *data)
 			ret = panfrost_mmu_map_fault_addr(pfdev, as, addr);
 
 		if (ret) {
-			struct panfrost_mmu *fmmu, *owner = NULL;
+			struct panfrost_mmu *fmmu, *owner = NULL, *as_owner;
 			phys_addr_t cpu_pa = 0;
 
 			/* rp4pro: name the client and say whether the CPU-side
@@ -1241,6 +1241,8 @@ static irqreturn_t panfrost_mmu_irq_handler_thread(int irq, void *data)
 					break;
 				}
 			}
+			/* Only compared with the owner later, never dereferenced. */
+			as_owner = owner;
 			/*
 			 * The context may be on its way out: its last ref
 			 * dropped and panfrost_mmu_release_ctx() waits for
@@ -1295,13 +1297,33 @@ static irqreturn_t panfrost_mmu_irq_handler_thread(int irq, void *data)
 			}
 
 			spin_lock(&pfdev->as_lock);
-			/* Ignore MMU interrupts on this AS until it's been
-			 * re-enabled.
+			/*
+			 * as_lock was dropped above.  If the faulting context
+			 * released the AS meanwhile (its jobs ended, e.g.
+			 * through the hard stop, and the AS was reclaimed, or
+			 * the context was freed), the AS may now belong to
+			 * another context: do not disable that one's AS.  The
+			 * faulting jobs are gone with the AS.
 			 */
-			pfdev->as_faulty_mask |= mask;
+			list_for_each_entry(fmmu, &pfdev->as_lru_list, list) {
+				if (fmmu->as == as)
+					break;
+			}
+			if (list_entry_is_head(fmmu, &pfdev->as_lru_list, list))
+				fmmu = NULL;
+			if (fmmu == as_owner) {
+				/* Ignore MMU interrupts on this AS until
+				 * it's been re-enabled.
+				 */
+				pfdev->as_faulty_mask |= mask;
 
-			/* Disable the MMU to kill jobs on this AS. */
-			panfrost_mmu_disable(pfdev, as);
+				/* Disable the MMU to kill jobs on this AS. */
+				panfrost_mmu_disable(pfdev, as);
+			} else {
+				dev_warn(pfdev->base.dev,
+					 "fault AS%d: AS changed owner while the fault was handled, not disabling it\n",
+					 as);
+			}
 			spin_unlock(&pfdev->as_lock);
 		}
 
