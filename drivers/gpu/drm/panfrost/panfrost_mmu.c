@@ -754,7 +754,14 @@ found_mmu:
 		    offset < (node->start + node->size)) {
 			mapping = drm_mm_node_to_panfrost_mapping(node);
 
-			kref_get(&mapping->refcount);
+			/*
+			 * A mapping whose last reference is gone stays in
+			 * the drm_mm until panfrost_gem_mapping_release()
+			 * has unmapped it; it is freed right after.  Treat
+			 * it as not mapped.
+			 */
+			if (!kref_get_unless_zero(&mapping->refcount))
+				mapping = NULL;
 			break;
 		}
 	}
